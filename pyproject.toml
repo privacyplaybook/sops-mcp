@@ -36,7 +36,7 @@ classifiers = [
     "Topic :: System :: Systems Administration",
 ]
 dependencies = [
-    "cryptography>=42.0",
+    "cryptography>=51.0.1",  # 50.x wheels bundle OpenSSL 4.0.3; see requirements.in
     "mcp>=1.23.0,<2.0.0",
     "python-multipart>=0.0.26",
     "pyyaml>=6.0",

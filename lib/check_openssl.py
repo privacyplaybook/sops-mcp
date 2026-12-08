@@ -16,27 +16,34 @@ image would still ship a vulnerable OpenSSL. The image has two:
         /usr/lib/apk/db/installed
 
 Every installed libcrypto and libssl package (`openssl-4.0-libcrypto`,
-`openssl-4.0-libssl`, or an unversioned `libcrypto3` / `libssl3`) must be
-at or above MINIMUM, compared as apk compares versions. Exits non-zero
-naming each package below it or with a version this can't parse, or if
-the database has no libcrypto or no libssl package at all (a moved
-database, or a renamed package, must not pass). Fail-closed: a package on
-an older OpenSSL line (3.x) fails too, even if that line has its own fix;
-change MINIMUM deliberately if the image ever moves to one.
+`openssl-4.0-libssl`, or an unversioned `libcrypto3` / `libssl3`), and
+each OpenSSL the options name, must be at or above the floor for its
+release line (FLOORS, by major.minor), compared as apk compares versions.
+Fail-closed: a version on a line FLOORS doesn't list fails (an older line
+such as 3.x may have its own fix, a newer one may not have it yet), as does
+a pre-release ("4.0.4-dev"); add the line's floor deliberately.
 
-Standard library only: the runtime image is distroless.
+Exits 1 naming each OpenSSL below its floor, on an unlisted line, with a
+version this can't parse, or that can't be probed; if the database can't
+be read or has no libcrypto or no libssl package at all (a moved database,
+or a renamed package, must not pass). Exits 2 on an unknown option.
+
+The default and `--loaded` use only the standard library (the runtime
+image is distroless). `--cryptography` imports the `cryptography` package,
+so run it with the venv's interpreter (`/opt/venv/bin/python -I`), not
+`/usr/bin/python3`.
 """
 
 import re
 import sys
 
-# 4.0.4-r0 fixes the Chainguard advisories (CGA-*) published against
-# Wolfi's openssl-4.0 4.0.3-r8, the version in v0.12.1's image (OSV,
-# ecosystem Wolfi, package openssl-4.0).
-MINIMUM = "4.0.4-r0"
-# The same floor for an OpenSSL that isn't a Wolfi package, as reported by
-# the library itself (no package revision).
-MINIMUM_UPSTREAM = (4, 0, 4)
+# Floor per OpenSSL release line, (major, minor) -> first fixed version.
+# 4.0.4 (Wolfi 4.0.4-r0) fixes the Chainguard advisories (CGA-*) published
+# against Wolfi's openssl-4.0 4.0.3-r8, the version in v0.12.1's image (OSV,
+# ecosystem Wolfi, package openssl-4.0). 4.1.1 is the 4.1 line's release
+# of the same date (1 Dec 2026). Upstream versions (the loaded library,
+# cryptography's bundled copy) are compared without the package revision.
+FLOORS = {(4, 0): "4.0.4-r0", (4, 1): "4.1.1-r0"}
 
 DEFAULT_DB = "/usr/lib/apk/db/installed"
 
@@ -95,22 +102,45 @@ def installed_packages(text: str) -> list[tuple[str, str]]:
     return packages
 
 
-def upstream_version(text: str) -> tuple[int, int, int]:
-    """(major, minor, patch) from an "OpenSSL 4.0.3 29 Sep 2026" string."""
-    match = re.match(r"OpenSSL (\d+)\.(\d+)\.(\d+)\b", text)
+def upstream_version(text: str) -> str:
+    """ "4.0.3" from an "OpenSSL 4.0.3 29 Sep 2026" string.
+
+    A suffix on the version ("4.0.4-dev", "4.0.4-alpha1") is a pre-release
+    and doesn't parse, so it fails rather than passing as 4.0.4.
+    """
+    match = re.match(r"OpenSSL (\d+\.\d+\.\d+)(?: |$)", text)
     if not match:
         raise ValueError(f"unparseable OpenSSL version {text!r}")
-    return (int(match[1]), int(match[2]), int(match[3]))
+    return match[1]
 
 
-def check_upstream(label: str, text: str, bad: list[str], checked: list[str]) -> None:
-    floor = ".".join(map(str, MINIMUM_UPSTREAM))
+def below_floor(version: str) -> str | None:
+    """Why `version` (apk or upstream form) fails its line's floor, or None."""
+    key = version_key(version)
+    line = key[0][:2]
+    floor = FLOORS.get(line)
+    if floor is None:
+        listed = ", ".join(".".join(map(str, k)) for k in FLOORS)
+        return f"{version} is on OpenSSL line {'.'.join(map(str, line))}, which has no floor (listed: {listed})"
+    if key < version_key(floor):
+        return f"{version} is older than {floor}"
+    return None
+
+
+def check_upstream(label: str, probe, bad: list[str], checked: list[str]) -> None:
+    try:
+        text = probe()
+    except Exception as exc:  # noqa: BLE001 - any probe failure fails the check
+        bad.append(f"{label}: can't read it: {type(exc).__name__}: {exc}")
+        return
     checked.append(f"{label}: {text}")
     try:
-        if upstream_version(text) < MINIMUM_UPSTREAM:
-            bad.append(f"{label} is {text}, older than {floor}")
+        reason = below_floor(upstream_version(text))
     except ValueError as exc:
         bad.append(f"{label}: {exc}")
+        return
+    if reason:
+        bad.append(f"{label} ({text}): {reason}")
 
 
 def loaded_openssl() -> str:
@@ -144,7 +174,6 @@ def main(args: list[str]) -> int:
         print(f"Can't read the apk database {db}: {exc}")
         return 1
 
-    floor = version_key(MINIMUM)
     bad: list[str] = []
     kinds = set()
     checked: list[str] = []
@@ -155,8 +184,9 @@ def main(args: list[str]) -> int:
         kinds.add(match[1])
         checked.append(f"{name}-{version}")
         try:
-            if version_key(version) < floor:
-                bad.append(f"{name} {version} is older than {MINIMUM}")
+            reason = below_floor(version)
+            if reason:
+                bad.append(f"{name} {reason}")
         except ValueError as exc:
             bad.append(f"{name}: {exc}")
 
@@ -165,21 +195,18 @@ def main(args: list[str]) -> int:
             bad.append(f"no lib{kind} package in {db}: nothing was checked")
 
     if "--loaded" in flags:
-        check_upstream("ssl module's OpenSSL", loaded_openssl(), bad, checked)
+        check_upstream("ssl module's OpenSSL", loaded_openssl, bad, checked)
     if "--cryptography" in flags:
-        try:
-            text = cryptography_openssl()
-        except ImportError as exc:
-            bad.append(f"can't import cryptography's OpenSSL backend: {exc}")
-        else:
-            check_upstream("cryptography's bundled OpenSSL", text, bad, checked)
+        check_upstream(
+            "cryptography's bundled OpenSSL", cryptography_openssl, bad, checked
+        )
 
     if bad:
         print("OpenSSL check FAILED:")
         for line in bad:
             print(f"  {line}")
         return 1
-    print(f"OpenSSL OK (>= {MINIMUM}): {'; '.join(checked)}")
+    print(f"OpenSSL OK: {'; '.join(checked)}")
     return 0
 
 

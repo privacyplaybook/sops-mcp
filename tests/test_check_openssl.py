@@ -150,7 +150,7 @@ def test_upstream_openssl_below_floor_fails(
     monkeypatch.setattr(guard, attr, lambda: "OpenSSL 4.0.3 29 Sep 2026")
     db = _db(tmp_path, *FIXED)
     assert guard.main([flag, db]) == 1
-    assert "4.0.3 29 Sep 2026, older than 4.0.4" in capsys.readouterr().out
+    assert "4.0.3 is older than 4.0.4-r0" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("flag", ["--cryptography", "--loaded"])
@@ -183,9 +183,10 @@ def test_unknown_option_fails(tmp_path: Path) -> None:
 
 
 def test_real_cryptography_backend_reports_a_version() -> None:
-    # The import path the image relies on still exists in the installed
-    # cryptography, and its answer parses.
-    assert guard.upstream_version(guard.cryptography_openssl()) >= (3, 0, 0)
+    # Whatever cryptography ci.yml resolves (not the locked one: only the
+    # image build in image.yml imports the shipped wheel) still has the
+    # probe's import path, and its answer parses.
+    assert guard.upstream_version(guard.cryptography_openssl())
 
 
 def test_dockerfile_runs_the_check_in_the_final_stage() -> None:
@@ -200,3 +201,41 @@ def test_dockerfile_runs_the_check_in_the_final_stage() -> None:
         '"--loaded", "--cryptography", "/usr/lib/apk/db/installed"]'
     )
     assert expected in final_stage
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "OpenSSL 4.0.4-dev",
+        "OpenSSL 4.0.4-alpha1 1 Nov 2026",
+        "OpenSSL 4.1.0 1 Oct 2026",  # 4.1 line, below its floor 4.1.1
+        "OpenSSL 4.2.0 1 Jan 2027",  # a line with no floor listed
+        "OpenSSL 3.5.4 30 Sep 2025",  # an older line, not listed
+    ],
+)
+def test_prerelease_or_unlisted_line_fails(
+    tmp_path: Path, monkeypatch, text: str
+) -> None:
+    monkeypatch.setattr(guard, "cryptography_openssl", lambda: text)
+    assert guard.main(["--cryptography", _db(tmp_path, *FIXED)]) == 1
+
+
+def test_apk_package_on_newer_line_below_its_floor_fails(tmp_path: Path) -> None:
+    db = _db(
+        tmp_path,
+        ("openssl-4.1-libcrypto", "4.1.0-r0"),
+        ("openssl-4.1-libssl", "4.1.1-r0"),
+    )
+    assert guard.main([db]) == 1
+
+
+@pytest.mark.parametrize("error", [AttributeError("gone"), OSError("no .so")])
+def test_probe_error_is_reported_not_raised(
+    tmp_path: Path, monkeypatch, capsys, error: Exception
+) -> None:
+    def broken() -> str:
+        raise error
+
+    monkeypatch.setattr(guard, "loaded_openssl", broken)
+    assert guard.main(["--loaded", _db(tmp_path, *FIXED)]) == 1
+    assert "can't read it" in capsys.readouterr().out
