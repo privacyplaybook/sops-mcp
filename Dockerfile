@@ -85,13 +85,16 @@ COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certifica
 RUN --mount=type=bind,source=lib/check_trust_store.py,target=/tmp/check_trust_store.py \
     ["/usr/bin/python3", "-I", "/tmp/check_trust_store.py", "/etc/ssl", "/opt/venv", "/usr/lib", "/usr/share"]
 
-# Fail the build if the base's OpenSSL (openssl-4.0-libcrypto and -libssl)
-# is older than lib/check_openssl.py's MINIMUM, 4.0.4-r0. It comes only from
-# the runtime base digest above (no apk here to upgrade it), so a re-pin to
-# an older or stale digest must not ship. Reads the apk database directly;
-# bind-mounted and exec form, like the trust store check.
+# Fail the build if any OpenSSL in the image is older than
+# lib/check_openssl.py's floor, 4.0.4: the base's Wolfi packages
+# (openssl-4.0-libcrypto and -libssl, read from the apk database; they come
+# only from the runtime base digest above, with no apk here to upgrade
+# them), the libssl the ssl module actually loads, and the copy statically
+# linked into the cryptography wheel in /opt/venv. The venv's interpreter,
+# so the shipped wheel is the one imported. Bind-mounted and exec form,
+# like the trust store check.
 RUN --mount=type=bind,source=lib/check_openssl.py,target=/tmp/check_openssl.py \
-    ["/usr/bin/python3", "-I", "/tmp/check_openssl.py", "/usr/lib/apk/db/installed"]
+    ["/opt/venv/bin/python", "-I", "/tmp/check_openssl.py", "--loaded", "--cryptography", "/usr/lib/apk/db/installed"]
 
 ENV PATH=/opt/venv/bin:$PATH
 ENV SOPS_MCP_TRANSPORT=sse

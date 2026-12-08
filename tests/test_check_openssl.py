@@ -72,9 +72,7 @@ def test_one_stale_library_fails(tmp_path: Path, capsys) -> None:
     assert "openssl-4.0-libssl 4.0.3-r8" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize(
-    "missing", ["openssl-4.0-libcrypto", "openssl-4.0-libssl"]
-)
+@pytest.mark.parametrize("missing", ["openssl-4.0-libcrypto", "openssl-4.0-libssl"])
 def test_missing_library_fails(tmp_path: Path, missing: str) -> None:
     present = {"openssl-4.0-libcrypto", "openssl-4.0-libssl"} - {missing}
     db = _db(tmp_path, *BASE, *((n, "4.0.4-r0") for n in present))
@@ -126,3 +124,79 @@ def test_apk_version_order(lower: str, higher: str) -> None:
 
 def test_equal_versions() -> None:
     assert guard.version_key("4.0.4-r0") == guard.version_key("4.0.4")
+
+
+FIXED = (
+    ("openssl-4.0-libcrypto", "4.0.4-r0"),
+    ("openssl-4.0-libssl", "4.0.4-r0"),
+)
+
+
+def test_non_utf8_file_path_is_tolerated(tmp_path: Path) -> None:
+    db = tmp_path / "installed"
+    text = "".join(_record(n, v) + "\n" for n, v in FIXED)
+    db.write_bytes(text.encode() + b"C:Q1x=\nP:other\nV:1-r0\nF:usr/share/caf\xe9\n")
+    assert guard.main([str(db)]) == 0
+
+
+@pytest.mark.parametrize(
+    ("flag", "attr"),
+    [("--cryptography", "cryptography_openssl"), ("--loaded", "loaded_openssl")],
+)
+def test_upstream_openssl_below_floor_fails(
+    tmp_path: Path, monkeypatch, capsys, flag: str, attr: str
+) -> None:
+    # cryptography 50.0.2's wheel bundles this one.
+    monkeypatch.setattr(guard, attr, lambda: "OpenSSL 4.0.3 29 Sep 2026")
+    db = _db(tmp_path, *FIXED)
+    assert guard.main([flag, db]) == 1
+    assert "4.0.3 29 Sep 2026, older than 4.0.4" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("flag", ["--cryptography", "--loaded"])
+@pytest.mark.parametrize(
+    "text", ["OpenSSL 4.0.4 1 Dec 2026", "OpenSSL 4.1.1 1 Dec 2026"]
+)
+def test_upstream_openssl_at_or_above_floor_passes(
+    tmp_path: Path, monkeypatch, flag: str, text: str
+) -> None:
+    monkeypatch.setattr(guard, "cryptography_openssl", lambda: text)
+    monkeypatch.setattr(guard, "loaded_openssl", lambda: text)
+    assert guard.main([flag, _db(tmp_path, *FIXED)]) == 0
+
+
+def test_unparseable_upstream_version_fails(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(guard, "cryptography_openssl", lambda: "LibreSSL 4.1.0")
+    assert guard.main(["--cryptography", _db(tmp_path, *FIXED)]) == 1
+
+
+def test_cryptography_not_importable_fails(tmp_path: Path, monkeypatch) -> None:
+    def missing() -> str:
+        raise ImportError("No module named 'cryptography'")
+
+    monkeypatch.setattr(guard, "cryptography_openssl", missing)
+    assert guard.main(["--cryptography", _db(tmp_path, *FIXED)]) == 1
+
+
+def test_unknown_option_fails(tmp_path: Path) -> None:
+    assert guard.main(["--crytography", _db(tmp_path, *FIXED)]) == 2
+
+
+def test_real_cryptography_backend_reports_a_version() -> None:
+    # The import path the image relies on still exists in the installed
+    # cryptography, and its answer parses.
+    assert guard.upstream_version(guard.cryptography_openssl()) >= (3, 0, 0)
+
+
+def test_dockerfile_runs_the_check_in_the_final_stage() -> None:
+    # The script is only a guard if the shipped stage runs it, with every
+    # check switched on, against the image's apk database.
+    dockerfile = (ROOT / "Dockerfile").read_text()
+    final_stage = dockerfile[dockerfile.rindex("\nFROM ") :]
+    expected = (
+        "RUN --mount=type=bind,source=lib/check_openssl.py,"
+        "target=/tmp/check_openssl.py \\\n"
+        '    ["/opt/venv/bin/python", "-I", "/tmp/check_openssl.py", '
+        '"--loaded", "--cryptography", "/usr/lib/apk/db/installed"]'
+    )
+    assert expected in final_stage

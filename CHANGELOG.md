@@ -9,12 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
-- **OpenSSL 4.0.4-r0 in the image.** Both Chainguard Python base digests
-  (runtime and `-dev` build stage) are re-pinned and cosign-verified; the
-  runtime base now carries `openssl-4.0-libcrypto` and `openssl-4.0-libssl`
-  4.0.4-r0, up from 4.0.3-r8 in v0.12.1. A new build-time check,
-  `lib/check_openssl.py`, reads the image's apk database and fails the
-  build if either library is older than 4.0.4-r0, or missing.
+- **OpenSSL 4.0.4 or later everywhere in the image.** Both Chainguard
+  Python base digests (runtime and `-dev` build stage) are re-pinned and
+  cosign-verified: the runtime base's `openssl-4.0-libcrypto` and
+  `openssl-4.0-libssl` go from 4.0.3-r8 (v0.12.1) to 4.0.4-r0, fixing the
+  Chainguard advisories (CGA-*) against 4.0.3-r8. `cryptography` goes from
+  50.0.2 to 51.0.1, because 50.0.2's wheel statically links its own
+  OpenSSL 4.0.3; 51.0.1 bundles 4.1.1. A new build-time check,
+  `lib/check_openssl.py`, fails the build if the base's OpenSSL packages,
+  the libssl the `ssl` module loads, or `cryptography`'s bundled OpenSSL is
+  older than 4.0.4, missing, or unparseable.
 
 ## [0.12.1]
 

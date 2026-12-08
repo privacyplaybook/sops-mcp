@@ -1,11 +1,19 @@
-"""Fail the image build if the image's OpenSSL is older than a floor.
+"""Fail the image build if any OpenSSL in the image is older than a floor.
 
 Run in the Dockerfile's final stage, so the build itself fails when the
-image would still ship a vulnerable OpenSSL. The runtime stage is
-distroless (no apk binary), so this reads Wolfi's package database
-directly: `/usr/lib/apk/db/installed`, the file Grype also scans.
+image would still ship a vulnerable OpenSSL. The image has two:
 
-    python3 lib/check_openssl.py /usr/lib/apk/db/installed
+- the base image's, from Wolfi packages. The runtime stage is distroless
+  (no apk binary), so this reads the package database directly:
+  `/usr/lib/apk/db/installed`, the file Grype also scans. With `--loaded`
+  it also checks the libssl the `ssl` module actually loaded, in case a
+  library file and the database disagree.
+- the copy statically linked into the `cryptography` wheel, which apk
+  doesn't know about and Grype doesn't see. `--cryptography` checks it;
+  run with the venv's interpreter so it imports the shipped wheel.
+
+    /opt/venv/bin/python -I lib/check_openssl.py --loaded --cryptography \
+        /usr/lib/apk/db/installed
 
 Every installed libcrypto and libssl package (`openssl-4.0-libcrypto`,
 `openssl-4.0-libssl`, or an unversioned `libcrypto3` / `libssl3`) must be
@@ -22,9 +30,13 @@ Standard library only: the runtime image is distroless.
 import re
 import sys
 
-# 4.0.4-r0 fixes the OpenSSL advisories reported against 4.0.3-r8 in
-# v0.12.1's image (owen/sops-mcp-deploy#37 on the operator's Gitea).
+# 4.0.4-r0 fixes the Chainguard advisories (CGA-*) published against
+# Wolfi's openssl-4.0 4.0.3-r8, the version in v0.12.1's image (OSV,
+# ecosystem Wolfi, package openssl-4.0).
 MINIMUM = "4.0.4-r0"
+# The same floor for an OpenSSL that isn't a Wolfi package, as reported by
+# the library itself (no package revision).
+MINIMUM_UPSTREAM = (4, 0, 4)
 
 DEFAULT_DB = "/usr/lib/apk/db/installed"
 
@@ -41,8 +53,15 @@ VERSION = re.compile(
 SUFFIX = re.compile(r"_(alpha|beta|pre|rc|cvs|svn|git|hg|p)(\d*)")
 # Pre-release suffixes sort below no suffix (0); the rest above it.
 SUFFIX_RANK = {
-    "alpha": -4, "beta": -3, "pre": -2, "rc": -1,
-    "cvs": 1, "svn": 2, "git": 3, "hg": 4, "p": 5,
+    "alpha": -4,
+    "beta": -3,
+    "pre": -2,
+    "rc": -1,
+    "cvs": 1,
+    "svn": 2,
+    "git": 3,
+    "hg": 4,
+    "p": 5,
 }
 
 
@@ -76,19 +95,59 @@ def installed_packages(text: str) -> list[tuple[str, str]]:
     return packages
 
 
-def main(args: list[str]) -> int:
-    db = args[0] if args else DEFAULT_DB
+def upstream_version(text: str) -> tuple[int, int, int]:
+    """(major, minor, patch) from an "OpenSSL 4.0.3 29 Sep 2026" string."""
+    match = re.match(r"OpenSSL (\d+)\.(\d+)\.(\d+)\b", text)
+    if not match:
+        raise ValueError(f"unparseable OpenSSL version {text!r}")
+    return (int(match[1]), int(match[2]), int(match[3]))
+
+
+def check_upstream(label: str, text: str, bad: list[str], checked: list[str]) -> None:
+    floor = ".".join(map(str, MINIMUM_UPSTREAM))
+    checked.append(f"{label}: {text}")
     try:
-        with open(db, encoding="utf-8") as handle:
+        if upstream_version(text) < MINIMUM_UPSTREAM:
+            bad.append(f"{label} is {text}, older than {floor}")
+    except ValueError as exc:
+        bad.append(f"{label}: {exc}")
+
+
+def loaded_openssl() -> str:
+    import ssl  # noqa: PLC0415 - only for --loaded
+
+    return ssl.OPENSSL_VERSION
+
+
+def cryptography_openssl() -> str:
+    from cryptography.hazmat.backends.openssl import (  # noqa: PLC0415
+        backend,
+    )
+
+    return backend.openssl_version_text()
+
+
+def main(args: list[str]) -> int:
+    flags = {a for a in args if a.startswith("--")}
+    unknown = flags - {"--loaded", "--cryptography"}
+    if unknown:
+        print(f"Unknown option(s): {sorted(unknown)}")
+        return 2
+    paths = [a for a in args if not a.startswith("--")]
+    db = paths[0] if paths else DEFAULT_DB
+    try:
+        # File-path lines in the database are raw bytes; only P: and V:
+        # are read, so undecodable bytes elsewhere must not stop the check.
+        with open(db, encoding="utf-8", errors="surrogateescape") as handle:
             text = handle.read()
     except OSError as exc:
         print(f"Can't read the apk database {db}: {exc}")
         return 1
 
     floor = version_key(MINIMUM)
-    bad = []
+    bad: list[str] = []
     kinds = set()
-    checked = []
+    checked: list[str] = []
     for name, version in installed_packages(text):
         match = OPENSSL_LIB.match(name)
         if not match:
@@ -105,12 +164,22 @@ def main(args: list[str]) -> int:
         if kind not in kinds:
             bad.append(f"no lib{kind} package in {db}: nothing was checked")
 
+    if "--loaded" in flags:
+        check_upstream("ssl module's OpenSSL", loaded_openssl(), bad, checked)
+    if "--cryptography" in flags:
+        try:
+            text = cryptography_openssl()
+        except ImportError as exc:
+            bad.append(f"can't import cryptography's OpenSSL backend: {exc}")
+        else:
+            check_upstream("cryptography's bundled OpenSSL", text, bad, checked)
+
     if bad:
         print("OpenSSL check FAILED:")
         for line in bad:
             print(f"  {line}")
         return 1
-    print(f"OpenSSL OK (>= {MINIMUM}): {', '.join(checked)}")
+    print(f"OpenSSL OK (>= {MINIMUM}): {'; '.join(checked)}")
     return 0
 
 
