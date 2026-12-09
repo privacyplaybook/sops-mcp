@@ -3,7 +3,7 @@
 # ---- build stage ----
 # Wolfi-based image with apk + shell + build toolchain. Used to install
 # Python deps into a venv and to source the sops + age binaries.
-FROM cgr.dev/chainguard/python:latest-dev@sha256:c047e6d1e47b09144a771bfde6595a00c49dc8571caa7dd62df88634e84304ae AS build
+FROM cgr.dev/chainguard/python:latest-dev@sha256:4ce2a816a359b0fd231a23361edaa15284143d2209bfc3e85ea4fca8a4dfc8d5 AS build
 
 USER root
 
@@ -64,7 +64,7 @@ RUN python -m pip uninstall --yes pip
 # ---- runtime stage ----
 # Distroless Wolfi Python. No shell, no apk, no package manager. Runs as
 # the built-in `nonroot` user (uid 65532) by default.
-FROM cgr.dev/chainguard/python:latest@sha256:f6e5c2e056393d48fa8afa1ea58a1394db4cd5de1a8f0f48105c8e88fcd4f9d3
+FROM cgr.dev/chainguard/python:latest@sha256:132d5a4bcae283946e429b5f727acd8e13188c56d8cc0dc86a9c4e4c7be50797
 
 # Anti-squatting annotation required by registry.modelcontextprotocol.io
 # when an OCI image is referenced by a server.json submission. The label
@@ -84,6 +84,17 @@ COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certifica
 # image. Exec form: this stage has no shell.
 RUN --mount=type=bind,source=lib/check_trust_store.py,target=/tmp/check_trust_store.py \
     ["/usr/bin/python3", "-I", "/tmp/check_trust_store.py", "/etc/ssl", "/opt/venv", "/usr/lib", "/usr/share"]
+
+# Fail the build if any OpenSSL in the image is older than
+# lib/check_openssl.py's floor, 4.0.4: the base's Wolfi packages
+# (openssl-4.0-libcrypto and -libssl, read from the apk database; they come
+# only from the runtime base digest above, with no apk here to upgrade
+# them), the libssl the ssl module actually loads, and the copy statically
+# linked into the cryptography wheel in /opt/venv. The venv's interpreter,
+# so the shipped wheel is the one imported. Bind-mounted and exec form,
+# like the trust store check.
+RUN --mount=type=bind,source=lib/check_openssl.py,target=/tmp/check_openssl.py \
+    ["/opt/venv/bin/python", "-I", "/tmp/check_openssl.py", "--loaded", "--cryptography", "/usr/lib/apk/db/installed"]
 
 ENV PATH=/opt/venv/bin:$PATH
 ENV SOPS_MCP_TRANSPORT=sse

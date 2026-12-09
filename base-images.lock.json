@@ -2,7 +2,7 @@
   "cgr.dev/chainguard/python:latest": {
     "cosign_detail": "verified against the pinned signer",
     "cosign_signed": true,
-    "digest": "sha256:f6e5c2e056393d48fa8afa1ea58a1394db4cd5de1a8f0f48105c8e88fcd4f9d3",
+    "digest": "sha256:132d5a4bcae283946e429b5f727acd8e13188c56d8cc0dc86a9c4e4c7be50797",
     "used_in": [
       "Dockerfile"
     ]
@@ -10,7 +10,7 @@
   "cgr.dev/chainguard/python:latest-dev": {
     "cosign_detail": "verified against the pinned signer",
     "cosign_signed": true,
-    "digest": "sha256:c047e6d1e47b09144a771bfde6595a00c49dc8571caa7dd62df88634e84304ae",
+    "digest": "sha256:4ce2a816a359b0fd231a23361edaa15284143d2209bfc3e85ea4fca8a4dfc8d5",
     "used_in": [
       "Dockerfile"
     ]
