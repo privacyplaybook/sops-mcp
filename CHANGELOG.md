@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.2]
+
 ### Security
 
 - **OpenSSL 4.0.4 or later everywhere in the image.** Both Chainguard
