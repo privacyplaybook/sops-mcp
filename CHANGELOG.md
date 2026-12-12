@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **`lib/pin_base_images.py` writes nothing when an image fails.** If a
+  tag fails to resolve or an image doesn't verify against its pinned
+  signer, it no longer rewrites the `Dockerfile` and
+  `base-images.lock.json` before exiting 1: it leaves both as they were,
+  prints a diff of what it would have changed, and exits 1 (#82).
+
+### Fixed
+
+- **One FROM-line parser for both base image scripts.**
+  `lib/verify_base_images.py` and `lib/pin_base_images.py` now share
+  `iter_from_refs()`, so a `FROM --platform=… <image>` line is read as
+  `<image>` (the verifier used to report `--platform=…` as an unpinned
+  image, and the pinner skipped the line), and both take the image of a
+  malformed digest as everything before the `@`. The verifier reads the
+  lock once and passes it to the cosign check (#54).
+
 ## [0.12.2]
 
 ### Security

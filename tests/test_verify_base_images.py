@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -37,6 +38,10 @@ def _write(root: Path, dockerfile: str, lock: dict | None) -> None:
         (root / "base-images.lock.json").write_text(json.dumps(lock))
 
 
+def _read_lock(root: Path) -> dict:
+    return json.loads((root / "base-images.lock.json").read_text())
+
+
 def _entry(digest):
     return {"digest": digest, "cosign_signed": True, "used_in": ["Dockerfile"]}
 
@@ -48,7 +53,7 @@ LOCK = {DEV: _entry(D1), RUN: _entry(D2)}
 @pytest.fixture(autouse=True)
 def _no_cosign(monkeypatch):
     # main() would otherwise call cosign over the network when it is on PATH.
-    monkeypatch.setattr(verifier, "check_cosign_signatures", lambda root: [])
+    monkeypatch.setattr(verifier, "check_cosign_signatures", lambda lock_data: [])
     # main() chdirs into the root it checks; put the cwd back afterwards.
     monkeypatch.chdir(Path.cwd())
 
@@ -136,7 +141,7 @@ def test_bad_lock_skips_cosign(tmp_path: Path, monkeypatch, lock_text) -> None:
     _write(tmp_path, DOCKERFILE, None)
     (tmp_path / "base-images.lock.json").write_text(lock_text)
 
-    def _cosign(root):
+    def _cosign(lock_data):
         raise AssertionError("cosign check ran on a lock that disagrees")
 
     monkeypatch.setattr(verifier, "check_cosign_signatures", _cosign)
@@ -149,11 +154,94 @@ def test_pin_error_skips_cosign(tmp_path: Path, monkeypatch) -> None:
     lock = {DEV: _entry(D1), RUN: "not an object"}
     (tmp_path / "base-images.lock.json").write_text(json.dumps(lock))
 
-    def _cosign(root):
+    def _cosign(lock_data):
         raise AssertionError("cosign check ran despite a pin error")
 
     monkeypatch.setattr(verifier, "check_cosign_signatures", _cosign)
     assert verifier.main(str(tmp_path)) == 1
+
+
+# --- one FROM-line parser, one lock read (#54) ---
+
+
+@pytest.mark.parametrize(
+    ("line", "image_ref", "base", "digest"),
+    [
+        (f"FROM {RUN}@{D1}\n", f"{RUN}@{D1}", RUN, D1),
+        (f"from {DEV}@{D1} as build\n", f"{DEV}@{D1}", DEV, D1),
+        (f"FROM --platform=$BUILDPLATFORM {DEV}@{D1} AS b\n", f"{DEV}@{D1}", DEV, D1),
+        (f"FROM --platform=linux/amd64 {RUN}\n", RUN, RUN, None),
+        # A malformed digest: not pinned, and the base is what precedes '@'.
+        (f"FROM {RUN}@{D1}x\n", f"{RUN}@{D1}x", RUN, None),
+        (f"FROM {RUN}@sha256:ABC\n", f"{RUN}@sha256:ABC", RUN, None),
+    ],
+)
+def test_parse_from_line(line, image_ref, base, digest) -> None:
+    ref = verifier.parse_from_line("Dockerfile", 1, line)
+    assert ref is not None
+    assert (ref.image_ref, ref.base, ref.digest) == (image_ref, base, digest)
+
+
+@pytest.mark.parametrize(
+    "line", ["RUN true\n", "FROM scratch\n", "FROM ${BASE}\n", "FROM $BASE AS b\n"]
+)
+def test_parse_from_line_skips(line) -> None:
+    assert verifier.parse_from_line("Dockerfile", 1, line) is None
+
+
+def test_platform_flag_is_not_the_image(tmp_path: Path, capsys) -> None:
+    """R2-5: --platform=... was read as the image and reported unpinned."""
+    dockerfile = (
+        f"FROM --platform=$BUILDPLATFORM {DEV}@{D1} AS build\n"
+        f"FROM --platform=linux/amd64 {RUN}@{D2}\n"
+    )
+    _write(tmp_path, dockerfile, LOCK)
+    assert verifier.check_digest_pins(str(tmp_path)) == []
+    assert verifier.check_lock_agreement(str(tmp_path)) == []
+    assert verifier.main(str(tmp_path)) == 0
+
+
+def test_unpinned_platform_line_names_the_image(tmp_path: Path) -> None:
+    _write(tmp_path, f"FROM --platform=linux/amd64 {RUN}\n", {RUN: _entry(D2)})
+    errors = verifier.check_digest_pins(str(tmp_path))
+    assert errors == [f"Dockerfile:1: {RUN} is not digest-pinned"]
+    assert verifier.check_lock_agreement(str(tmp_path)) == []
+
+
+def test_malformed_digest_counts_its_base_as_used(tmp_path: Path) -> None:
+    """R2-6: the lock entry of the image before '@' is not reported unused."""
+    _write(tmp_path, DOCKERFILE.replace(D2, D2 + "x"), LOCK)
+    assert verifier.check_lock_agreement(str(tmp_path)) == []
+
+
+def test_lock_is_read_once_and_passed_to_cosign(tmp_path: Path, monkeypatch) -> None:
+    """R2-8: the cosign check gets the lock main() read, not a re-read."""
+    _write(tmp_path, DOCKERFILE, LOCK)
+    seen = []
+
+    def _cosign(lock_data):
+        seen.append(lock_data)
+        return []
+
+    monkeypatch.setattr(verifier, "check_cosign_signatures", _cosign)
+    real_load = verifier.load_lock
+    loads = []
+
+    def _load(root):
+        loads.append(root)
+        return real_load(root)
+
+    monkeypatch.setattr(verifier, "load_lock", _load)
+    assert verifier.main(str(tmp_path)) == 0
+    assert len(loads) == 1
+    assert seen == [LOCK]
+
+
+def test_cosign_check_does_not_read_the_lock_file(tmp_path: Path, monkeypatch) -> None:
+    v = _real_cosign_check()
+    monkeypatch.setattr(v.subprocess, "run", _FakeCosign())
+    monkeypatch.chdir(tmp_path)  # no lock file here
+    assert v.check_cosign_signatures(LOCK) == []
 
 
 # --- cosign signer pinning (#66) ---
@@ -228,7 +316,7 @@ def test_cosign_is_called_with_exact_identity(tmp_path: Path, monkeypatch) -> No
     fake = _FakeCosign()
     monkeypatch.setattr(v.subprocess, "run", fake)
     _write(tmp_path, DOCKERFILE, LOCK)
-    assert v.check_cosign_signatures(str(tmp_path)) == []
+    assert v.check_cosign_signatures(_read_lock(tmp_path)) == []
     assert len(fake.calls) == 2
     for args in fake.calls:
         assert not any("regexp" in a for a in args)
@@ -248,7 +336,7 @@ def test_wrong_signer_fails_the_check(tmp_path: Path, monkeypatch) -> None:
         _FakeCosign(signer=(EVIL_IDENTITY, GITHUB_OIDC)),
     )
     _write(tmp_path, DOCKERFILE, LOCK)
-    errors = v.check_cosign_signatures(str(tmp_path))
+    errors = v.check_cosign_signatures(_read_lock(tmp_path))
     assert len(errors) == 2
     assert all("no matching signatures" in e for e in errors)
     assert v.main(str(tmp_path)) == 1
@@ -261,7 +349,7 @@ def test_wrong_issuer_fails_the_check(tmp_path: Path, monkeypatch) -> None:
         _FakeCosign(signer=(CHAINGUARD_IDENTITY, "https://accounts.google.com")),
     )
     _write(tmp_path, DOCKERFILE, LOCK)
-    assert len(v.check_cosign_signatures(str(tmp_path))) == 2
+    assert len(v.check_cosign_signatures(_read_lock(tmp_path))) == 2
 
 
 def test_unsigned_lock_entry_is_an_error(tmp_path: Path, monkeypatch) -> None:
@@ -271,7 +359,7 @@ def test_unsigned_lock_entry_is_an_error(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(v.subprocess, "run", fake)
     lock = {DEV: _entry(D1), RUN: {**_entry(D2), "cosign_signed": False}}
     _write(tmp_path, DOCKERFILE, lock)
-    errors = v.check_cosign_signatures(str(tmp_path))
+    errors = v.check_cosign_signatures(_read_lock(tmp_path))
     assert len(errors) == 1
     assert RUN in errors[0]
     assert v.main(str(tmp_path)) == 1
@@ -283,7 +371,7 @@ def test_unlisted_registry_is_an_error(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(v.subprocess, "run", fake)
     other = "docker.io/library/python:3.13"
     _write(tmp_path, f"FROM {other}@{D3}\n", {other: _entry(D3)})
-    errors = v.check_cosign_signatures(str(tmp_path))
+    errors = v.check_cosign_signatures(_read_lock(tmp_path))
     assert len(errors) == 1
     assert "no pinned signer" in errors[0]
     assert fake.calls == []
@@ -299,7 +387,7 @@ def test_missing_cosign_is_an_error(tmp_path: Path, monkeypatch) -> None:
 
     monkeypatch.setattr(v.subprocess, "run", _missing)
     _write(tmp_path, DOCKERFILE, LOCK)
-    errors = v.check_cosign_signatures(str(tmp_path))
+    errors = v.check_cosign_signatures(_read_lock(tmp_path))
     assert len(errors) == 2
     assert all("cosign not installed" in e for e in errors)
     assert v.main(str(tmp_path)) == 1
@@ -315,14 +403,17 @@ def test_cosign_timeout_is_an_error(tmp_path: Path, monkeypatch) -> None:
 
     monkeypatch.setattr(v.subprocess, "run", _slow)
     _write(tmp_path, DOCKERFILE, LOCK)
-    assert all("timed out" in e for e in v.check_cosign_signatures(str(tmp_path)))
+    errors = v.check_cosign_signatures(_read_lock(tmp_path))
+    assert all("timed out" in e for e in errors)
     assert v.main(str(tmp_path)) == 1
 
 
 def test_pin_script_uses_the_same_signers() -> None:
     """pin_base_images.py records what verify_base_images.py re-checks."""
     text = (ROOT / "lib" / "pin_base_images.py").read_text()
-    assert "from verify_base_images import cosign_verify" in text
+    assert re.search(
+        r"from verify_base_images import \([^)]*\bcosign_verify\b", text
+    )
     assert "regexp" not in text
 
 

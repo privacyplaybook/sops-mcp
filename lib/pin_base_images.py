@@ -5,25 +5,30 @@ Finds all Dockerfiles in the repo, resolves the current digest for each
 base image tag via the registry v2 API, and rewrites FROM lines to include
 @sha256:... digests. Also verifies each digest with cosign against the
 signer pinned for its registry (TRUSTED_SIGNERS in verify_base_images.py)
-and records the results in base-images.lock.json. Exits 1 if any image
-could not be pinned or did not verify: lib/verify_base_images.py would
-fail that lock in CI.
+and records the results in base-images.lock.json. If any image could not
+be pinned or did not verify (lib/verify_base_images.py would fail that lock
+in CI), it writes nothing, prints what it would have changed, and exits 1.
 
 Usage:
     python3 lib/pin_base_images.py          # from repo root
 """
 
-import glob
+import difflib
 import json
 import os
-import re
 import subprocess
 import sys
 
 import requests
 
 # Run as `python3 lib/pin_base_images.py`, so lib/ is on sys.path.
-from verify_base_images import cosign_verify
+from verify_base_images import (
+    LOCK_FILE,
+    FromRef,
+    cosign_verify,
+    find_dockerfiles,
+    iter_from_refs,
+)
 
 # --- Registry helpers ---
 
@@ -50,8 +55,9 @@ def _parse_image_ref(image_ref: str) -> tuple[str, str, str]:
 
     Returns registry as '' for Docker Hub images.
     """
-    # Strip any existing digest
-    image_ref = re.sub(r"@sha256:[a-f0-9]+", "", image_ref)
+    # Strip any digest, well-formed or not: the base is everything before
+    # the '@', as verify_base_images.FromRef.base has it.
+    image_ref = image_ref.split("@", 1)[0]
 
     # Split tag
     if ":" in image_ref.split("/")[-1]:
@@ -164,74 +170,51 @@ def check_cosign(image_with_digest: str) -> tuple[bool, str]:
 
 
 # --- Dockerfile processing ---
-
-FROM_RE = re.compile(
-    r"^(FROM\s+)"           # FROM keyword
-    r"(\S+)"                # image reference
-    r"(\s+AS\s+\S+)?"      # optional AS alias
-    r"(\s*#.*)?"            # optional comment
-    r"\s*$",
-    re.IGNORECASE,
-)
+# FROM lines are parsed by verify_base_images.iter_from_refs, the same parser
+# the CI check uses, so the two scripts always agree on each line's image.
 
 
-def find_dockerfiles(root: str) -> list[str]:
-    """Find all Dockerfiles in the repo."""
-    patterns = ["**/Dockerfile", "**/Dockerfile.*", "**/Dockerfile_*"]
-    files = set()
-    for pattern in patterns:
-        files.update(glob.glob(os.path.join(root, pattern), recursive=True))
-    return sorted(files)
+def rewrite_dockerfile(
+    text: str, name: str, refs: list[FromRef], updates: dict[str, str]
+) -> tuple[str, list[str]]:
+    """Pin the FROM lines of one Dockerfile's text: (new text, errors).
 
-
-def extract_from_refs(dockerfile: str) -> list[tuple[int, str, str]]:
-    """Extract (line_number, full_line, image_ref) from FROM lines."""
-    results = []
-    with open(dockerfile) as f:
-        for i, line in enumerate(f.readlines()):
-            m = FROM_RE.match(line)
-            if m:
-                image_ref = m.group(2)
-                # Skip scratch and ARG-based refs
-                if image_ref.lower() == "scratch" or image_ref.startswith("$"):
-                    continue
-                results.append((i, line, image_ref))
-    return results
-
-
-def update_dockerfile(dockerfile: str, updates: dict[str, str]):
-    """Rewrite FROM lines in a Dockerfile with digest-pinned refs."""
-    with open(dockerfile) as f:
-        lines = f.readlines()
-
-    changed = False
-    for i, line in enumerate(lines):
-        m = FROM_RE.match(line)
-        if not m:
+    `name` is the Dockerfile's path for error messages, `refs` its FROM
+    references (from iter_from_refs), `updates` maps a base ref
+    to its new digest. A line that needs a new reference but has more than
+    an AS alias and a comment after it can't be rewritten, and is an error.
+    """
+    lines = text.splitlines(keepends=True)
+    errors = []
+    for r in refs:
+        if r.base not in updates:
             continue
-        image_ref = m.group(2)
-        # Strip existing digest to get the base ref for lookup
-        base_ref = re.sub(r"@sha256:[a-f0-9]+", "", image_ref)
-        if base_ref in updates:
-            digest = updates[base_ref]
-            new_ref = f"{base_ref}@{digest}"
-            as_clause = m.group(3) or ""
-            comment = m.group(4) or ""
-            new_line = f"{m.group(1)}{new_ref}{as_clause}{comment}\n"
-            if lines[i] != new_line:
-                lines[i] = new_line
-                changed = True
+        new_ref = f"{r.base}@{updates[r.base]}"
+        new_line = r.rewrite(new_ref)
+        if new_line is None:
+            if r.image_ref != new_ref:
+                errors.append(
+                    f"{name}:{r.lineno}: can't rewrite this FROM line to "
+                    f"{new_ref}; edit it by hand"
+                )
+            continue
+        lines[r.lineno - 1] = new_line
+    return "".join(lines), errors
 
-    if changed:
-        with open(dockerfile, "w") as f:
-            f.writelines(lines)
 
-    return changed
+def _print_diff(old: str, new: str, name: str) -> None:
+    for line in difflib.unified_diff(
+        old.splitlines(keepends=True),
+        new.splitlines(keepends=True),
+        fromfile=f"a/{name}",
+        tofile=f"b/{name}",
+    ):
+        print(f"    {line.rstrip(chr(10))}")
 
 
 # --- Main ---
 
-def main():
+def main() -> None:
     root = subprocess.run(
         ["git", "rev-parse", "--show-toplevel"],
         capture_output=True, text=True, check=True,
@@ -242,11 +225,10 @@ def main():
     print(f"Found {len(dockerfiles)} Dockerfiles\n")
 
     # Collect unique image refs
+    refs = list(iter_from_refs(root))
     all_refs: dict[str, list[str]] = {}  # base_ref -> [dockerfiles]
-    for df in dockerfiles:
-        for _, _, image_ref in extract_from_refs(df):
-            base_ref = re.sub(r"@sha256:[a-f0-9]+", "", image_ref)
-            all_refs.setdefault(base_ref, []).append(os.path.relpath(df, root))
+    for r in refs:
+        all_refs.setdefault(r.base, []).append(os.path.relpath(r.path, root))
 
     print(f"Found {len(all_refs)} unique base images:\n")
 
@@ -264,7 +246,7 @@ def main():
             updates[ref] = digest
 
             # Determine full image ref for cosign (need registry prefix for Docker Hub)
-            registry, repo, tag = _parse_image_ref(ref)
+            registry, repo, _tag = _parse_image_ref(ref)
             if registry:
                 cosign_ref = f"{registry}/{repo}@{digest}"
             else:
@@ -281,7 +263,7 @@ def main():
                 "used_in": used_in,
             }
         else:
-            print(f"    Digest: FAILED TO RESOLVE")
+            print("    Digest: FAILED TO RESOLVE")
             lock_data[ref] = {
                 "digest": None,
                 "cosign_signed": False,
@@ -290,38 +272,79 @@ def main():
             }
         print()
 
-    # Update Dockerfiles
-    print("Updating Dockerfiles...")
+    # Work out every change before writing any, so a failure writes nothing.
+    rewritten: dict[str, tuple[str, str]] = {}  # dockerfile -> (old, new)
+    rewrite_errors = []
     for df in dockerfiles:
-        relpath = os.path.relpath(df, root)
-        if update_dockerfile(df, updates):
-            print(f"  Updated: {relpath}")
-        else:
-            print(f"  No changes: {relpath}")
+        with open(df) as f:
+            old = f.read()
+        new, errs = rewrite_dockerfile(
+            old, os.path.relpath(df, root),
+            [r for r in refs if r.path == df], updates,
+        )
+        rewritten[df] = (old, new)
+        rewrite_errors.extend(errs)
 
-    # Write lock file
-    lock_path = os.path.join(root, "base-images.lock.json")
-    with open(lock_path, "w") as f:
-        json.dump(lock_data, f, indent=2, sort_keys=True)
-    print(f"\nWrote {lock_path}")
+    lock_path = os.path.join(root, LOCK_FILE)
+    lock_text = json.dumps(lock_data, indent=2, sort_keys=True)
 
-    # Summary
     total = len(lock_data)
     pinned = sum(1 for v in lock_data.values() if v["digest"])
     signed = sum(1 for v in lock_data.values() if v["cosign_signed"])
+    failed = pinned < total or signed < total or bool(rewrite_errors)
+
+    if failed:
+        # Show what would have changed, and leave the working tree alone:
+        # a lock that fails here would only fail the verify job too.
+        print(f"Not writing the Dockerfiles or {LOCK_FILE}; would have made:")
+        for df, (old, new) in rewritten.items():
+            relpath = os.path.relpath(df, root)
+            if new != old:
+                print(f"  Would update: {relpath}")
+                _print_diff(old, new, relpath)
+            else:
+                print(f"  No changes: {relpath}")
+        try:
+            with open(lock_path) as f:
+                old_lock = f.read()
+        except FileNotFoundError:
+            old_lock = ""
+        if lock_text != old_lock:
+            print(f"  Would update: {LOCK_FILE}")
+            _print_diff(old_lock, lock_text, LOCK_FILE)
+        else:
+            print(f"  No changes: {LOCK_FILE}")
+    else:
+        # Update Dockerfiles
+        print("Updating Dockerfiles...")
+        for df, (old, new) in rewritten.items():
+            relpath = os.path.relpath(df, root)
+            if new != old:
+                with open(df, "w") as f:
+                    f.write(new)
+                print(f"  Updated: {relpath}")
+            else:
+                print(f"  No changes: {relpath}")
+
+        # Write lock file
+        with open(lock_path, "w") as f:
+            f.write(lock_text)
+        print(f"\nWrote {lock_path}")
+
+    # Summary
     print(f"\nSummary: {pinned}/{total} pinned, {signed}/{total} cosign verified")
 
-    failed = False
     if pinned < total:
         print("ERROR: Some images could not be pinned!")
-        failed = True
     if signed < total:
         print(
             "ERROR: Some images did not verify against their pinned signer; "
-            "lib/verify_base_images.py will fail this lock. Do not commit it."
+            "lib/verify_base_images.py would fail this lock."
         )
-        failed = True
+    for err in rewrite_errors:
+        print(f"ERROR: {err}")
     if failed:
+        print("Nothing was written. Fix the errors above and re-run.")
         sys.exit(1)
 
 
