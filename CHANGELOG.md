@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+These affect only files written with the sops CLI: sops-mcp itself stores
+strings.
+
+- **A key named `<<` no longer makes a file unreadable** (#85). sops writes
+  it as `!!merge <<:`, which was read as a YAML merge and refused as
+  invalid YAML by every tool. It is now an ordinary key named `"<<"`; sops
+  applies no merges either.
+- **An infinite or NaN number no longer blocks the whole file** (#85).
+  sops can't write those as JSON, so decrypt now retries with YAML output
+  when that is the failure, and every tool can read and edit the file. The
+  value is kept as it is (a `type:float`) when the file is re-encrypted,
+  and encrypt no longer refuses one. The old error remains for the case
+  where the retry fails too.
+- **Whole-number floats keep their type** (#86). sops decrypts `5.0`,
+  `8080.0` or `-0.0` stored as `type:float` to `5`, `8080`, `-0`, so an
+  edit of any other key re-stored them as `type:int` (and `-0.0` as `0`).
+  Decrypt now takes the type back from each value's `ENC[...,type:float]`
+  tag.
+
 ## [0.12.2]
 
 ### Security

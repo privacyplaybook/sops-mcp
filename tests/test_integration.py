@@ -3,6 +3,7 @@ throwaway age keypair. Requires `sops` and `age-keygen` on PATH.
 """
 
 import hashlib
+import json
 import math
 import os
 import subprocess
@@ -946,9 +947,14 @@ async def test_integers_keep_exact_value_and_type(server):
 
 
 @pytest.mark.parametrize("value", [math.inf, -math.inf, math.nan])
-async def test_infinite_number_is_refused_at_encrypt(server, value):
-    with pytest.raises(SopsError, match="infinite or NaN"):
-        server.encryptor.encrypt({"A": {"deep": [value]}}, _domain(server))
+async def test_infinite_number_round_trips(server, value):
+    # Refused before #85, when decrypt could not read it back.
+    domain = _domain(server)
+    content = server.encryptor.encrypt({"A": {"deep": [value]}}, domain)
+    assert "type:float" in content
+    back = server.encryptor.decrypt(content, domain)["A"]["deep"][0]
+    assert type(back) is float
+    assert back == value or (math.isnan(back) and math.isnan(value))
 
 
 @pytest.mark.parametrize("value", [2**63, -(2**63) - 1, 2**64])
@@ -1033,14 +1039,21 @@ async def test_new_integer_outside_int64_is_still_refused_with_a_stored_one(
         server.encryptor.encrypt(values, domain)
 
 
-async def test_infinite_number_from_the_cli_is_a_clear_decrypt_error(
+async def test_unreadable_nonfinite_is_still_a_clear_decrypt_error(
     server, monkeypatch
 ):
-    # As the sops CLI would write it: sops-mcp's own encrypt refuses .inf.
+    # If the YAML retry fails too, the old message still explains it.
     domain = _domain(server)
-    monkeypatch.setattr(sops_module, "_check_numbers", lambda _value: None)
     content = server.encryptor.encrypt({"A": math.inf}, domain)
-    monkeypatch.undo()
+    real = SopsEncryptor._run_decrypt
+
+    def json_only(self, config, path, env, output_type):
+        result = real(self, config, path, env, output_type)
+        if output_type == "yaml":
+            result.returncode = 1
+        return result
+
+    monkeypatch.setattr(SopsEncryptor, "_run_decrypt", json_only)
     with pytest.raises(SopsError, match="infinite or NaN"):
         server.encryptor.decrypt(content, domain)
 
@@ -1081,3 +1094,150 @@ async def test_null_exclude_chars_means_no_exclusions(server):
     content = server.encryptor.encrypt(values, domain)
     rotated = await server._rotate_generated({"encrypted_content": content})
     assert len(server.encryptor.decrypt(rotated[0].text, domain)["S"]) == 8
+
+
+# --- Values the sops CLI writes that sops-mcp itself never does (#85, #86) ---
+
+
+def _typed(value):
+    """A value with every leaf's type made part of it, for exact equality."""
+    if isinstance(value, dict):
+        return {k: _typed(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_typed(v) for v in value]
+    if isinstance(value, float):
+        return ("float", repr(value))  # repr keeps -0.0 and nan apart
+    return (type(value).__name__, value)
+
+
+async def test_merge_key_is_an_ordinary_key(server, tmp_path):
+    domain = _domain(server)
+    content = _sops_cli_encrypt(
+        'NESTED:\n  "<<": x\n  y: 1\nLIST:\n  - "<<": z\nOTHER: o\n',
+        domain, tmp_path,
+    )
+    assert "!!merge <<:" in content  # how sops writes the key
+    assert sops_module.recipients_of(content) == (domain.age_argument,)
+    values = server.encryptor.decrypt(content, domain)
+    assert values["NESTED"] == {"<<": "x", "y": 1}
+
+    listed = await server._list_secrets({"encrypted_content": content})
+    assert "NESTED" in listed[0].text
+    updated = await server._add_secrets({
+        "encrypted_content": content,
+        "secrets": [{"key_name": "NEW", "source": "external", "value": "n"}],
+    })
+    after = server.encryptor.decrypt(updated[0].text, domain)
+    assert after["NESTED"] == {"<<": "x", "y": 1}
+    assert after["LIST"] == [{"<<": "z"}]
+    assert after["NEW"] == "n"
+
+
+async def test_cli_file_with_nonfinite_numbers_is_readable_and_editable(
+    server, tmp_path
+):
+    domain = _domain(server)
+    content = _sops_cli_encrypt(
+        "POS: .inf\nNEG: -.inf\nNAN: .nan\nDEEP:\n  - .inf\n  - 2\n"
+        "TEXT: '.inf'\nNUM: '0189'\nOTHER: x\n",
+        domain, tmp_path,
+    )
+    expected = {
+        "POS": math.inf, "NEG": -math.inf, "NAN": math.nan,
+        "DEEP": [math.inf, 2], "TEXT": ".inf", "NUM": "0189", "OTHER": "x",
+    }
+    assert _typed(server.encryptor.decrypt(content, domain)) == _typed(
+        expected
+    )
+
+    listed = await server._list_secrets({"encrypted_content": content})
+    assert "POS" in listed[0].text
+    updated = await server._add_secrets({
+        "encrypted_content": content,
+        "secrets": [{"key_name": "NEW", "source": "external", "value": "n"}],
+    })
+    after = server.encryptor.decrypt(updated[0].text, domain)
+    after.pop("_meta_unencrypted")  # add_secrets starts a metadata block
+    assert _typed(after) == _typed({**expected, "NEW": "n"})
+
+
+async def test_integral_floats_keep_their_type(server, tmp_path):
+    domain = _domain(server)
+    content = _sops_cli_encrypt(
+        "F: 5.0\nZ: -0.0\nP: 8080.0\nI: 3\nNZ: -0\nL:\n  - 1.0\n  - 2\n"
+        "M:\n  r: 0.5\n  w: 2.0\n"
+        "_meta_unencrypted:\n  n: 7\n",
+        domain, tmp_path,
+    )
+    expected = {
+        "F": 5.0, "Z": -0.0, "P": 8080.0, "I": 3, "NZ": 0, "L": [1.0, 2],
+        "M": {"r": 0.5, "w": 2.0}, "_meta_unencrypted": {"n": 7},
+    }
+    assert _typed(server.encryptor.decrypt(content, domain)) == _typed(
+        expected
+    )
+
+    # Re-encrypted, each float is stored as type:float again.
+    again = server.encryptor.encrypt(
+        server.encryptor.decrypt(content, domain), domain
+    )
+    stored = sops_module.load_sops_yaml(again)
+    for key in ("F", "Z", "P"):
+        assert stored[key].endswith(",type:float]"), key
+    assert stored["I"].endswith(",type:int]")
+    assert stored["L"][0].endswith(",type:float]")
+    assert stored["L"][1].endswith(",type:int]")
+    assert _typed(server.encryptor.decrypt(again, domain)) == _typed(expected)
+
+
+def _main_decrypt(content, domain, tmp_path):
+    """Decrypt as main did before #85/#86: JSON, with ints read as int64."""
+    path = tmp_path / "main.enc.yaml"
+    path.write_text(content)
+    config = tmp_path / "empty-sops-config.yaml"
+    config.write_text("")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("SOPS_AGE")}
+    env["SOPS_AGE_KEY"] = "\n".join(domain.keys)
+    out = subprocess.run(
+        ["sops", "--config", str(config), "decrypt", "--input-type", "yaml",
+         "--output-type", "json", str(path)],
+        capture_output=True, text=True, check=True, env=env,
+    ).stdout
+
+    def parse_int(text):
+        value = int(text)
+        return value if -(2**63) <= value < 2**63 else float(text)
+
+    return json.loads(out, parse_int=parse_int) or {}
+
+
+async def test_ordinary_files_decrypt_exactly_as_before(server, tmp_path):
+    # Backward compatibility: for a file with no `<<` key, no infinite or
+    # NaN number and no integral float, decrypt (and so every tool built on
+    # it) gives what main gave, types included, before and after an edit.
+    domain = _domain(server)
+    created = await server._create_secrets({
+        "secrets": [
+            {"key_name": "GEN", "source": "generated", "length": 16},
+            {"key_name": "EXT", "source": "external", "value": "0189"},
+        ]
+    })
+    cli = _sops_cli_encrypt(
+        "S: text\nI: 42\nNEG: -7\nR: 0.25\nE: 1.5e-3\nB: true\n"
+        "NUL: null\nBIG: 99999999999999999999\nQ: '5.0'\n"
+        "NEST:\n  l: [1, 'a', 2.5, false]\n  d: {k: v}\n",
+        domain, tmp_path,
+    )
+    for content in (created[0].text, cli):
+        assert _typed(server.encryptor.decrypt(content, domain)) == _typed(
+            _main_decrypt(content, domain, tmp_path)
+        )
+        updated = await server._add_secrets({
+            "encrypted_content": content,
+            "secrets": [
+                {"key_name": "NEW", "source": "external", "value": "n"}
+            ],
+        })
+        assert _typed(
+            server.encryptor.decrypt(updated[0].text, domain)
+        ) == _typed(_main_decrypt(updated[0].text, domain, tmp_path))

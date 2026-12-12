@@ -40,9 +40,12 @@ class SopsError(Exception):
 # fail. So plaintext goes to sops as YAML with every string double-quoted
 # (_QuotedStrDumper: ints, floats, bools and nulls keep their YAML types,
 # which JSON input would turn into float64), comes back as JSON (nothing
-# to resolve, though an integral float such as 5.0 comes back as int 5),
-# and the YAML sops writes (the encrypted file, whose `_meta_unencrypted`
-# block is plaintext) is read with the YAML 1.2 core schema below (#77).
+# to resolve; an integral float such as 5.0 comes back as 5, and gets its
+# type back from its `type:float` tag, see _restore_float_types), and the
+# YAML sops writes (the encrypted file, whose `_meta_unencrypted` block is
+# plaintext) is read with the YAML 1.2 core schema below (#77). A file
+# holding an infinite or NaN number, which JSON can't write, is decrypted
+# to YAML instead (#85).
 _INT_RE = re.compile(r"[-+]?[0-9]+|0o[0-7]+|0x[0-9a-fA-F]+")
 _FLOAT_RE = re.compile(
     r"[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)(?:[eE][-+]?[0-9]+)?"
@@ -58,11 +61,17 @@ class SopsYamlLoader(yaml.SafeLoader):
     booleans, sexagesimals, timestamps or `=`. sops' own resolver (Go
     yaml.v3) accepts a little more as numbers (`0b101`, `1_000`, and `0123`
     as octal), so it quotes those strings when it writes them; reading them
-    as strings here is the safe side. A `<<` key is still a merge key.
+    as strings here is the safe side.
+
+    No merges: sops applies none, and writes a key named `<<` as
+    `!!merge <<`, so that key is read as the plain string key "<<" (#85).
     """
 
     # Emptied, not inherited: only the resolvers added below apply.
     yaml_implicit_resolvers: dict = {}  # noqa: RUF012 - BaseResolver declares it
+
+    def flatten_mapping(self, node: yaml.MappingNode) -> None:
+        """Apply no merge keys: a `!!merge` key stays an ordinary key."""
 
 
 def _construct_int(loader: yaml.SafeLoader, node: yaml.ScalarNode) -> int:
@@ -96,9 +105,84 @@ for _tag, _regexp, _first in (
     )
 SopsYamlLoader.add_constructor("tag:yaml.org,2002:int", _construct_int)
 SopsYamlLoader.add_constructor("tag:yaml.org,2002:float", _construct_float)
-# sops writes the string "<<" as `!!merge <<`. As a value it is that string;
-# SafeLoader still treats a `<<` *key* as a merge.
+# sops writes the string "<<" as `!!merge <<`, as a value or a key, and
+# flatten_mapping above leaves the key alone, so both read as that string.
 SopsYamlLoader.add_constructor("tag:yaml.org,2002:merge", _construct_str)
+
+
+class _StoredInt(int):
+    """An int read from sops' decrypted output, with the text it came from.
+
+    Lives only inside SopsEncryptor.decrypt: _restore_float_types turns
+    each one into a float (when its tag says float) or a plain int. The
+    text matters for `-0`, which is 0 as an int but -0.0 as a float.
+    """
+
+    text: str
+
+    def __new__(cls, text: str) -> "_StoredInt":
+        obj = super().__new__(cls, int(text, 0) if text.lstrip("+-")[:2]
+                              in ("0o", "0x") else int(text, 10))
+        obj.text = text
+        return obj
+
+
+class _DecryptedYamlLoader(SopsYamlLoader):
+    """SopsYamlLoader for sops' decrypted YAML: ints keep their text."""
+
+
+def _construct_stored_int(
+    loader: yaml.SafeLoader, node: yaml.ScalarNode
+) -> _StoredInt:
+    return _StoredInt(loader.construct_scalar(node))
+
+
+_DecryptedYamlLoader.add_constructor(
+    "tag:yaml.org,2002:int", _construct_stored_int
+)
+
+# One encrypted leaf that sops stored as a float64.
+_ENC_FLOAT_RE = re.compile(r"ENC\[AES256_GCM,[^\]]*,type:float\]")
+
+
+def _restore_float_types(decrypted: Any, encrypted: Any) -> Any:
+    """Give back the float type sops' decrypted output drops (#86).
+
+    sops writes a float64 with no fractional part (5.0, 8080.0, -0.0) as
+    `5`, `8080`, `-0` in both JSON and YAML, so it reads back as an int,
+    and re-encrypting would store it as `type:int`. Each encrypted value
+    in the file still carries the type sops decrypted it as, in its
+    `ENC[...,type:float]` tag, and the encrypted document has the same
+    shape as the decrypted one, less the `sops` block. So an int whose
+    encrypted leaf is tagged float becomes that float again, which is
+    what sops itself decrypts it to. Plaintext leaves (the
+    `_meta_unencrypted` block) have no tag and are left as they are.
+    Every other _StoredInt, keys included, becomes a plain int.
+    """
+    if isinstance(decrypted, dict):
+        enc = encrypted if isinstance(encrypted, dict) else {}
+        return {
+            # A key is never tagged (YAML output can give int keys).
+            (int(key) if isinstance(key, _StoredInt) else key):
+                _restore_float_types(value, enc.get(key))
+            for key, value in decrypted.items()
+        }
+    if isinstance(decrypted, list):
+        enc_list = encrypted if isinstance(encrypted, list) else []
+        return [
+            _restore_float_types(
+                value, enc_list[i] if i < len(enc_list) else None
+            )
+            for i, value in enumerate(decrypted)
+        ]
+    if isinstance(decrypted, _StoredInt):
+        if isinstance(encrypted, str) and _ENC_FLOAT_RE.fullmatch(encrypted):
+            try:
+                return float(decrypted.text)
+            except ValueError:
+                return float(int(decrypted))
+        return int(decrypted)
+    return decrypted
 
 
 class _QuotedStrDumper(yaml.SafeDumper):
@@ -113,10 +197,15 @@ def _represent_quoted_str(dumper: yaml.SafeDumper, value: str) -> yaml.Node:
 _QuotedStrDumper.add_representer(str, _represent_quoted_str)
 
 
-_INT64 = range(-(2**63), 2**63)
+# The int64 range, in which sops keeps an int exactly.
+_INT64_MIN = -(2**63)
+_INT64_MAX = 2**63 - 1
+
+# What sops prints when its JSON encoder meets an infinite or NaN float.
+_JSON_NONFINITE_RE = r"json: unsupported value: (?:[+-]Inf|NaN)"
 
 
-def _parse_stored_int(text: str) -> int | float:
+def _parse_stored_int(text: str) -> _StoredInt | float:
     """Read an integer from sops' decrypted JSON as the value sops holds.
 
     sops keeps an int as int64, so a JSON integer outside that range is a
@@ -125,15 +214,16 @@ def _parse_stored_int(text: str) -> int | float:
     float64, and re-encrypting it writes the stored value unchanged instead
     of an int that `_check_numbers` refuses as new input.
     """
-    value = int(text)
-    return value if value in _INT64 else float(text)
+    value = _StoredInt(text)
+    return value if _INT64_MIN <= value <= _INT64_MAX else float(text)
 
 
 def _check_numbers(value: Any) -> None:
     """Refuse numbers sops can't store and give back exactly.
 
-    sops keeps ints as int64 (larger ones fail or turn into float64), and
-    decrypting to JSON can't write an infinite or NaN float.
+    sops keeps ints as int64 (larger ones fail or turn into float64).
+    Infinite and NaN floats pass: sops stores them as `type:float`, and
+    decrypt reads them back (#85).
     """
     if isinstance(value, dict):
         for item in value.values():
@@ -143,14 +233,10 @@ def _check_numbers(value: Any) -> None:
             _check_numbers(item)
     elif isinstance(value, bool):
         return
-    elif isinstance(value, int) and value not in _INT64:
+    elif isinstance(value, int) and not _INT64_MIN <= value <= _INT64_MAX:
         raise SopsError(
             "an integer is outside the 64-bit range sops can store; "
             "store it as a string"
-        )
-    elif isinstance(value, float) and not math.isfinite(value):
-        raise SopsError(
-            "an infinite or NaN number can't be stored; store it as a string"
         )
 
 
@@ -578,29 +664,25 @@ class SopsEncryptor:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(encrypted_content)
 
-            result = subprocess.run(
-                [
-                    self.sops_binary,
-                    "--config", empty_config,
-                    "decrypt",
-                    "--input-type", "yaml",
-                    # JSON keeps the type sops stored: see SopsYamlLoader.
-                    "--output-type", "json",
-                    tmpfile,
-                ],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                timeout=30,
-                env=self._child_env(domain, scratch_home, with_keys=True),
-                check=False,
-            )
+            env = self._child_env(domain, scratch_home, with_keys=True)
+            # JSON keeps the type sops stored: see SopsYamlLoader.
+            result = self._run_decrypt(empty_config, tmpfile, env, "json")
+            output_type = "json"
+            if result.returncode != 0 and re.search(
+                _JSON_NONFINITE_RE, result.stderr
+            ):
+                # Go's JSON encoder has no infinity or NaN, but its YAML
+                # encoder writes them (.inf, .nan), and sops' YAML quotes
+                # every string that would read as anything else (#85).
+                retry = self._run_decrypt(empty_config, tmpfile, env, "yaml")
+                if retry.returncode == 0:
+                    result, output_type = retry, "yaml"
 
             if result.returncode != 0:
                 stderr = result.stderr.strip()
-                if re.search(r"json: unsupported value: (?:[+-]Inf|NaN)", stderr):
-                    # Go's JSON encoder has no infinity or NaN. Its message
-                    # names only the value kind, never the plaintext.
+                if re.search(_JSON_NONFINITE_RE, stderr):
+                    # Only if the YAML retry failed too. Go's message names
+                    # only the value kind, never the plaintext.
                     raise SopsError(
                         "sops decrypt failed: the file holds an infinite or "
                         "NaN number, which sops-mcp can't read. Quote it "
@@ -609,18 +691,56 @@ class SopsEncryptor:
                     )
                 raise SopsError(f"sops decrypt failed: {stderr}")
 
+            # Not chained or echoed: the text is decrypted plaintext.
+            if output_type == "json":
+                try:
+                    decrypted = json.loads(
+                        result.stdout, parse_int=_parse_stored_int
+                    )
+                except json.JSONDecodeError:
+                    raise SopsError(
+                        "sops decrypt returned output that is not JSON"
+                    ) from None
+            else:
+                try:
+                    decrypted = yaml.load(
+                        result.stdout,
+                        Loader=_DecryptedYamlLoader,  # noqa: S506 - SafeLoader
+                    )
+                except yaml.YAMLError:
+                    raise SopsError(
+                        "sops decrypt returned output that is not YAML"
+                    ) from None
             try:
-                return json.loads(
-                    result.stdout, parse_int=_parse_stored_int
-                ) or {}
-            except json.JSONDecodeError:
-                # Not chained or echoed: the text is decrypted plaintext.
-                raise SopsError(
-                    "sops decrypt returned output that is not JSON"
-                ) from None
+                encrypted = load_sops_yaml(encrypted_content)
+            except yaml.YAMLError:
+                # sops read it, so nothing to restore types from: ints
+                # stay ints, as they did before types were restored.
+                encrypted = None
+            return _restore_float_types(decrypted, encrypted) or {}
 
         finally:
             self._secure_cleanup(tmpfile, tmpdir)
+
+    def _run_decrypt(
+        self, config: str, path: str, env: dict[str, str], output_type: str
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                self.sops_binary,
+                "--config", config,
+                "decrypt",
+                "--input-type", "yaml",
+                "--output-type", output_type,
+                path,
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
+            env=env,
+            check=False,
+        )
 
     def _secure_cleanup(self, filepath: str, dirpath: str) -> None:
         """Overwrite file with zeros, then delete file and directory."""
