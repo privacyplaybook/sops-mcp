@@ -14,6 +14,7 @@ Usage:
 """
 
 import difflib
+import io
 import json
 import os
 import subprocess
@@ -184,7 +185,7 @@ def rewrite_dockerfile(
     to its new digest. A line that needs a new reference but has more than
     an AS alias and a comment after it can't be rewritten, and is an error.
     """
-    lines = text.splitlines(keepends=True)
+    lines = _lines(text)
     errors = []
     for r in refs:
         if r.base not in updates:
@@ -198,14 +199,24 @@ def rewrite_dockerfile(
                     f"{new_ref}; edit it by hand"
                 )
             continue
+        if r.lineno > len(lines) or lines[r.lineno - 1] != r.line:
+            # The text is not what iter_from_refs read: never guess a line.
+            errors.append(f"{name}:{r.lineno}: changed while being pinned")
+            continue
         lines[r.lineno - 1] = new_line
     return "".join(lines), errors
 
 
+def _lines(text: str) -> list[str]:
+    """Split as iterating a file does (on \\n only), so line numbers match
+    iter_from_refs; str.splitlines also breaks on \\f, U+2028 and others."""
+    return io.StringIO(text).readlines()
+
+
 def _print_diff(old: str, new: str, name: str) -> None:
     for line in difflib.unified_diff(
-        old.splitlines(keepends=True),
-        new.splitlines(keepends=True),
+        _lines(old),
+        _lines(new),
         fromfile=f"a/{name}",
         tofile=f"b/{name}",
     ):

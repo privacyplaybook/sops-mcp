@@ -178,6 +178,21 @@ def test_malformed_digest_is_repinned_on_its_base(repo: Path, monkeypatch) -> No
     assert verifier.main(str(repo)) == 0
 
 
+@pytest.mark.parametrize("sep", ["\x0c", "\x0b", "\x1c", "\x85", "\u2028", "\u2029"])
+def test_line_numbers_ignore_other_line_breaks(repo: Path, monkeypatch, sep) -> None:
+    """Only \\n ends a line, as in iter_from_refs, so the FROM line is the
+    one rewritten, never the line before it."""
+    dockerfile = (
+        f"FROM {DEV}@{OLD_DEV} AS build\n# a{sep}b\nRUN true\nFROM {RUN}@{OLD_RUN}\n"
+    )
+    (repo / "Dockerfile").write_text(dockerfile)
+    _registry(monkeypatch, {DEV: NEW_DEV, RUN: NEW_RUN})
+    pinner.main()
+    assert (repo / "Dockerfile").read_text() == (
+        f"FROM {DEV}@{NEW_DEV} AS build\n# a{sep}b\nRUN true\nFROM {RUN}@{NEW_RUN}\n"
+    )
+
+
 def test_unrewritable_line_fails_without_writing(
     repo: Path, monkeypatch, capsys
 ) -> None:
