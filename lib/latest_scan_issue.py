@@ -123,7 +123,7 @@ def _cell(text: str, cap: bool = True) -> str:
     return text[: MAX_CELL - 1] + "…"
 
 
-def render_body(
+def render_body(  # noqa: PLR0913 - keyword-only, named at every call
     *,
     rows: list[dict[str, str]],
     image: str,
@@ -238,7 +238,7 @@ def ensure_label(api: Api) -> None:
         )
 
 
-def report_findings(
+def report_findings(  # noqa: PLR0913 - keyword-only, named at every call
     api: Api,
     *,
     rows: list[dict[str, str]],
@@ -313,7 +313,7 @@ def report_clean(
     return "clean; closed " + ", ".join(f"#{i['number']}" for i in issues)
 
 
-def _close(
+def _close(  # noqa: PLR0913 - keyword-only, named at every call
     api: Api, number: int, *, image: str, digest: str, revision: str, run_url: str
 ) -> None:
     # Close first: a failed close leaves no "Closing." comment behind to be

@@ -54,7 +54,7 @@ def bundle_files(path: str, bad: list[str], seen: set[tuple[int, int]]) -> list[
     """
     if not os.path.isdir(path):
         return [path]  # a missing file is reported when it is opened
-    found = []
+    found: list[str] = []
 
     def unlistable(exc: OSError) -> None:
         bad.append(f"{exc.filename}: unreadable directory ({exc.strerror})")

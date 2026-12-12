@@ -121,7 +121,10 @@ def below_floor(version: str) -> str | None:
     floor = FLOORS.get(line)
     if floor is None:
         listed = ", ".join(".".join(map(str, k)) for k in FLOORS)
-        return f"{version} is on OpenSSL line {'.'.join(map(str, line))}, which has no floor (listed: {listed})"
+        return (
+            f"{version} is on OpenSSL line {'.'.join(map(str, line))}, "
+            f"which has no floor (listed: {listed})"
+        )
     if key < version_key(floor):
         return f"{version} is older than {floor}"
     return None
@@ -130,7 +133,7 @@ def below_floor(version: str) -> str | None:
 def check_upstream(label: str, probe, bad: list[str], checked: list[str]) -> None:
     try:
         text = probe()
-    except Exception as exc:  # noqa: BLE001 - any probe failure fails the check
+    except Exception as exc:  # any probe failure fails the check
         bad.append(f"{label}: can't read it: {type(exc).__name__}: {exc}")
         return
     checked.append(f"{label}: {text}")
@@ -190,9 +193,11 @@ def main(args: list[str]) -> int:
         except ValueError as exc:
             bad.append(f"{name}: {exc}")
 
-    for kind in ("crypto", "ssl"):
-        if kind not in kinds:
-            bad.append(f"no lib{kind} package in {db}: nothing was checked")
+    bad.extend(
+        f"no lib{kind} package in {db}: nothing was checked"
+        for kind in ("crypto", "ssl")
+        if kind not in kinds
+    )
 
     if "--loaded" in flags:
         check_upstream("ssl module's OpenSSL", loaded_openssl, bad, checked)
