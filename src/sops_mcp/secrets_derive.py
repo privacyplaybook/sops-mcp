@@ -7,9 +7,14 @@ the source secret is rotated.
 """
 
 import hashlib
+import hmac
 from collections.abc import Callable
+from typing import Any
 
-from .authelia_hash import generate_authelia_pbkdf2_hash
+from .authelia_hash import (
+    generate_authelia_pbkdf2_hash,
+    verify_authelia_pbkdf2_hash,
+)
 
 
 def _sha256_hex(source: str) -> str:
@@ -53,6 +58,31 @@ def derive_secret(source_value: str, transform: str) -> str:
         )
     fn: Callable[[str], str] = spec["fn"]
     return fn(source_value)
+
+
+def derivation_holds(source_value: Any, transform: str, value: Any) -> bool | None:
+    """Whether `value` is what `transform` makes of `source_value`.
+
+    A deterministic transform is recomputed and compared; a salted one
+    (pbkdf2_sha512_authelia) is verified against the salt and iteration
+    count in `value`. Returns None when that can't be told (a salted value
+    in a form the verifier doesn't read), and False for a value or source
+    that isn't a string, which no transform produces or takes.
+
+    Raises:
+        ValueError: If transform is not recognized.
+    """
+    if transform not in TRANSFORMS:
+        raise ValueError(f"Unknown transform {transform!r}")
+    if not isinstance(source_value, str) or not isinstance(value, str):
+        return False
+    if TRANSFORMS[transform]["deterministic"]:
+        return hmac.compare_digest(
+            derive_secret(source_value, transform).encode(), value.encode()
+        )
+    if transform == "pbkdf2_sha512_authelia":
+        return verify_authelia_pbkdf2_hash(source_value, value)
+    return None
 
 
 def topological_order(meta_secrets: dict) -> list[str]:

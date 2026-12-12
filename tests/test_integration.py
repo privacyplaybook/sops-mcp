@@ -383,11 +383,12 @@ def test_charset_schema_lists_urlsafe_and_documents_base64():
     assert "warning" in charset["description"]
 
 
-async def test_rotate_refuses_keys_the_metadata_block_does_not_describe(server):
-    """#46: sops_add_secrets on a legacy file writes a block that lists only
-    the new key. Rotation used to rebuild the file from that block alone, so
-    it returned a file without the legacy keys. It must refuse instead, name
-    the undescribed keys (never their values), and drop nothing."""
+async def test_rotate_keeps_keys_the_metadata_block_does_not_describe(server):
+    """#46, #67: sops_add_secrets on a legacy file writes a block that lists
+    only the new key. Rotation used to rebuild the file from that block
+    alone, so it dropped the legacy keys, and then refused the file. It now
+    carries them through unchanged (operator decision on #67), names them
+    (never their values), and rotates only what the block describes."""
     domain = _domain(server)
     legacy = server.encryptor.encrypt(
         {"LEGACY_A": "value-a-zz91", "LEGACY_B": "value-b-zz92"}, domain
@@ -405,21 +406,22 @@ async def test_rotate_refuses_keys_the_metadata_block_does_not_describe(server):
     }
     before = server.encryptor.decrypt(partial, domain)
 
-    with pytest.raises(ValueError, match="does not describe") as excinfo:
-        await server._rotate_generated({"encrypted_content": partial})
-    message = str(excinfo.value)
-    assert "LEGACY_A" in message
-    assert "LEGACY_B" in message
-    assert "NEW_TOKEN" not in message
+    rotated = await server._rotate_generated({"encrypted_content": partial})
+    summary = "\n".join(r.text for r in rotated[1:])
+    assert "Rotated: NEW_TOKEN" in summary
+    assert (
+        "Kept unchanged (not described by the _meta_unencrypted block, so "
+        "never rotated): LEGACY_A, LEGACY_B"
+    ) in summary
     for value in before.values():
         if isinstance(value, str):
-            assert value not in message
+            assert value not in summary
 
-    # Nothing returned, so nothing dropped: the input still decrypts to
-    # every key it held.
-    after = server.encryptor.decrypt(partial, domain)
-    assert after == before
-    assert {"LEGACY_A", "LEGACY_B", "NEW_TOKEN"} <= set(after)
+    after = server.encryptor.decrypt(rotated[0].text, domain)
+    assert after["LEGACY_A"] == "value-a-zz91"
+    assert after["LEGACY_B"] == "value-b-zz92"
+    assert after["NEW_TOKEN"] != before["NEW_TOKEN"]
+    assert set(after["_meta_unencrypted"]["secrets"]) == {"NEW_TOKEN"}
 
 
 async def _with_extra(server, extra, entries=None):
@@ -439,7 +441,7 @@ async def _with_extra(server, extra, entries=None):
     values = server.encryptor.decrypt(created[0].text, domain)
     values.update(extra)
     values["_meta_unencrypted"]["secrets"].update(entries or {})
-    return server.encryptor.encrypt(values, domain, carried=set(extra))
+    return server.encryptor.encrypt(values, domain, carried=dict(extra))
 
 
 @pytest.mark.parametrize(
@@ -449,25 +451,35 @@ async def _with_extra(server, extra, entries=None):
         # skips it, so rotating would drop the value and keep the entry.
         ({"LEGACY_A": "value-zz93"}, {"LEGACY_A": None}, "LEGACY_A"),
         ({"LEGACY_A": "value-zz93"}, {"LEGACY_A": "external"}, "LEGACY_A"),
-        # '_'-prefixed keys would be dropped too.
+        # '_'-prefixed keys used to be dropped too.
         ({"_note": "value-zz94"}, {}, "_note"),
+        # Kept in the clear as it was, and unchanged (#67).
+        ({"_note_unencrypted": "value-zz98"}, {}, "_note_unencrypted"),
         # A key named NO, which YAML 1.1 would load as False. sops (YAML
         # 1.2) keeps it a string, and so does the server's loader, so it is
         # named as written (the guard's str() is only a backstop).
         ({"NO": "value-zz95", "LEGACY_B": "value-zz96"}, {}, "NO"),
     ],
 )
-async def test_rotate_refuses_each_kind_of_undescribed_key(
+async def test_rotate_keeps_each_kind_of_undescribed_key(
     server, extra, entries, named
 ):
     content = await _with_extra(server, extra, entries)
-    with pytest.raises(ValueError, match="does not describe") as excinfo:
-        await server._rotate_generated({"encrypted_content": content})
-    message = str(excinfo.value)
-    assert named in message
-    assert "TOKEN" not in message
+    rotated = await server._rotate_generated({"encrypted_content": content})
+    summary = "\n".join(r.text for r in rotated[1:])
+    kept = summary.split("Kept unchanged", 1)[1]
+    assert named in kept
+    assert "TOKEN" not in kept
     for value in extra.values():
-        assert value not in message
+        assert value not in summary
+    after = server.encryptor.decrypt(rotated[0].text, _domain(server))
+    for key, value in extra.items():
+        assert after[key] == value
+    # The block is left as it was for the undescribed keys.
+    assert after["_meta_unencrypted"]["secrets"] == {
+        "TOKEN": after["_meta_unencrypted"]["secrets"]["TOKEN"],
+        **(entries or {}),
+    }
 
 
 # --- sops_add_metadata repairs a partial block (#72) ----------------------
@@ -783,27 +795,36 @@ async def test_add_metadata_names_but_accepts_an_existing_dangling_entry(
     ]
 
 
-async def test_rename_hint_avoids_rename_when_underscore_keys_exist(server):
-    """sops_rename_secret drops '_'-prefixed keys, so it isn't offered for
-    a file that holds one."""
+async def test_rename_hint_offers_rename_when_underscore_keys_exist(server):
+    """sops_rename_secret now carries '_'-prefixed keys through (#67), so
+    it is offered for a file that holds one, and does what it says."""
+    domain = _domain(server)
     content = server.encryptor.encrypt(
         {"db_password": "value-zz97", "_note": "value-zz94"},
-        _domain(server),
+        domain,
         carried={"db_password", "_note"},
     )
-    with pytest.raises(ValueError, match="sops CLI") as e:
+    with pytest.raises(ValueError, match="no metadata entry") as e:
         await server._add_metadata({
             "encrypted_content": content,
             "secret_metadata": {"DB": {"source": "external"}},
         })
-    assert "sops_rename_secret" not in str(e.value)
-
-
-async def test_rotate_refusal_offers_rename_for_a_plain_bad_name(server):
-    content = await _with_extra(server, {"db_password": "value-zz97"})
-    with pytest.raises(ValueError, match="does not describe") as e:
-        await server._rotate_generated({"encrypted_content": content})
     assert "with sops_rename_secret" in str(e.value)
+
+    renamed = await server._rename_secret({
+        "encrypted_content": content,
+        "old_name": "db_password",
+        "new_name": "DB_PASSWORD",
+    })
+    after = server.encryptor.decrypt(renamed[0].text, domain)
+    assert after == {"DB_PASSWORD": "value-zz97", "_note": "value-zz94"}
+
+
+async def test_rotate_keeps_a_plain_bad_name(server):
+    content = await _with_extra(server, {"db_password": "value-zz97"})
+    rotated = await server._rotate_generated({"encrypted_content": content})
+    after = server.encryptor.decrypt(rotated[0].text, _domain(server))
+    assert after["db_password"] == "value-zz97"
 
 
 # --- YAML-ambiguous values round-trip unchanged (#77) ---

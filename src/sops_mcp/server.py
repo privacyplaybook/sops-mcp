@@ -31,6 +31,7 @@ from .secrets_derive import (
     TRANSFORMS,
     VALID_TRANSFORMS,
     dependents_of,
+    derivation_holds,
     derive_secret,
     topological_order,
 )
@@ -38,12 +39,14 @@ from .secrets_generator import CHARSETS, entropy_warning, generate_secret
 from .sops import (
     K8S_ENCRYPTED_REGEX,
     KEY_NAME_PATTERN,
+    META_KEY,
     SopsEncryptor,
     SopsError,
     encryption_mode_features_of,
     envelope_from,
     key_features_of,
     load_sops_yaml,
+    recipients_from,
     recipients_of,
     unsupported_key_features,
 )
@@ -56,15 +59,11 @@ VALID_SOURCES = ("generated", "external", "derived")
 def _rename_hint(names: Any) -> str:
     """Where to send keys whose names no metadata entry can take (#72).
 
-    sops_rename_secret rebuilds the file without '_'-prefixed root keys
-    and fails on a non-string one, so it is offered only when every name
-    is a string without that prefix.
+    sops_rename_secret carries every other root key through, '_'-prefixed
+    ones included (#67), but can't take a non-string one, so it is offered
+    only when every name is a string.
     """
-    if all(
-        isinstance(n, str) and not n.startswith("_")
-        for n in names
-        if n != "_meta_unencrypted"
-    ):
+    if all(isinstance(n, str) for n in names):
         return "with sops_rename_secret"
     return "with the sops CLI"
 VALID_CHARSETS = tuple(CHARSETS.keys())
@@ -445,6 +444,22 @@ def _validate_spec_shapes(specs: Any) -> None:
                 raise ValueError(
                     f"Secret {position} needs a '{field}' string"
                 )
+        # Only the fields each source reads, and only where a wrong type
+        # used to crash (`from` as a set member) or reach generate_secret:
+        # a field the source ignores is still ignored.
+        if spec["source"] == "derived":
+            for field in ("from", "transform"):
+                value = spec.get(field)
+                if value is not None and not isinstance(value, str):
+                    raise ValueError(
+                        f"Secret {position}: '{field}' must be a string"
+                    )
+        elif spec["source"] == "generated" and "length" in spec:
+            length = spec["length"]
+            if not isinstance(length, int) or isinstance(length, bool):
+                raise ValueError(
+                    f"Secret {position}: 'length' must be an integer"
+                )
 
 
 def _reject_duplicate_names(names: list[Any]) -> None:
@@ -673,15 +688,6 @@ class SopsMcpServer:
             )
         return domain
 
-    @classmethod
-    def _reject_unsupported_content(cls, content: str) -> None:
-        """:meth:`_reject_unsupported_envelope`, from the raw content."""
-        try:
-            parsed = load_sops_yaml(content)
-        except yaml.YAMLError as exc:
-            raise SopsError(f"content is not valid YAML: {exc}") from exc
-        cls._reject_unsupported_envelope(parsed)
-
     @staticmethod
     def _reject_unsupported_envelope(parsed: Any) -> None:
         """Refuse a file this server cannot re-encrypt faithfully.
@@ -734,6 +740,10 @@ class SopsMcpServer:
         found" would come first). _check_recipients runs them again right
         before re-encrypting. Content with no sops block is left to the
         later checks, which already report it.
+
+        A root key that isn't a string (an unquoted `123:`, `true:` or
+        `~:`) is refused here: sops itself refuses to decrypt such a file,
+        and the tools used to fail on it with an internal error (#67).
         """
         try:
             parsed = load_sops_yaml(content)
@@ -745,16 +755,28 @@ class SopsMcpServer:
             raise ValueError("Content is not valid YAML")
         if isinstance(parsed.get("sops"), dict):
             self._reject_unsupported_envelope(parsed)
+        odd = [repr(k) for k in parsed if not isinstance(k, str)]
+        if odd:
+            raise ValueError(
+                f"File has {len(odd)} root key(s) that YAML reads as "
+                f"something other than a string: {', '.join(odd)}. sops "
+                "only supports string keys and refuses to decrypt such a "
+                "file. If they are meant as strings, quote them (for "
+                "example \"123\": instead of 123:) with the sops CLI; "
+                "nothing was changed."
+            )
         return parsed
 
-    def _check_recipients(self, content: str, domain: Domain) -> None:
+    def _check_recipients(self, parsed: dict, domain: Domain) -> None:
         """Refuse to re-encrypt a file onto a different recipient set.
 
-        Counts rather than lists the recipients: a wrong domain name should
-        not turn this into a way to enumerate another domain's keys.
+        Takes the document :meth:`_parse_for_mutation` returned, so the
+        content isn't parsed again (#35). Counts rather than lists the
+        recipients: a wrong domain name should not turn this into a way to
+        enumerate another domain's keys.
         """
-        self._reject_unsupported_content(content)
-        actual = set(recipients_of(content))
+        self._reject_unsupported_envelope(parsed)
+        actual = set(recipients_from(envelope_from(parsed)))
         expected = set(domain.recipients)
         if actual != expected:
             raise ValueError(
@@ -1397,9 +1419,11 @@ class SopsMcpServer:
             lines.append("")
         else:
             meta = parsed.get("_meta_unencrypted", {})
+            # A non-string key (an unquoted 123:) is listed, not crashed on.
             secret_keys = [
                 k for k in parsed
-                if k != "sops" and not k.startswith("_")
+                if k != "sops"
+                and not (isinstance(k, str) and k.startswith("_"))
             ]
         meta_secrets = meta.get("secrets", {}) if isinstance(meta, dict) else {}
         if not isinstance(meta_secrets, dict):
@@ -1421,7 +1445,8 @@ class SopsMcpServer:
             desc = info.get("description")
             if not isinstance(desc, str):
                 desc = ""
-            lines.append(f"{key:<30} {source:<12} {desc}")
+            shown = key if isinstance(key, str) else repr(key)
+            lines.append(f"{shown:<30} {source:<12} {desc}")
 
         if not secret_keys:
             lines.append("  (no secret keys found)")
@@ -1582,7 +1607,7 @@ class SopsMcpServer:
         ):
             recorded = meta_block["domain"].strip() or None
 
-        before = set(recipients_of(content))
+        before = set(recipients_from(envelope_from(parsed)))
 
         # Rekey re-encrypts a file onto its own domain's current recipient
         # list. It is not a way to move a file into a different domain:
@@ -1637,10 +1662,12 @@ class SopsMcpServer:
 
         decrypted = self.encryptor.decrypt(content, domain)
 
+        # Every root key but the block is carried through unchanged,
+        # '_'-prefixed ones included: they used to be dropped (#67).
         new_data: dict[str, Any] = {
             key: value
             for key, value in decrypted.items()
-            if not key.startswith("_")
+            if key != META_KEY
         }
         # A legacy file has no metadata block, and stamping an empty one on
         # would lock out sops_add_metadata (which refuses a file that
@@ -1656,7 +1683,7 @@ class SopsMcpServer:
             )
 
         encrypted_yaml = self.encryptor.encrypt(
-            new_data, domain, carried=decrypted.keys()
+            new_data, domain, carried=decrypted
         )
 
         after = set(domain.recipients)
@@ -1702,43 +1729,35 @@ class SopsMcpServer:
                 "No _meta_unencrypted block found. "
                 "Cannot determine which secrets to rotate."
             )
+        if not isinstance(meta_secrets, dict):
+            raise ValueError(
+                "The file's _meta_unencrypted block is malformed (its "
+                "'secrets' is not a mapping). Fix it with the sops CLI; "
+                "nothing was changed."
+            )
 
         domain = self._resolve_domain(arguments, meta)
-        self._check_recipients(content, domain)
+        self._check_recipients(parsed, domain)
 
         decrypted = self.encryptor.decrypt(content, domain)
 
-        # The file is rebuilt from the block alone, so a key it doesn't
-        # describe would be silently left out of the result (#46:
-        # sops_add_secrets on a legacy file writes a block listing only the
-        # new keys). Refuse and name them; never values. Every decrypted key
-        # but the block itself counts, '_'-prefixed ones included, since
-        # they would be dropped too. An entry that isn't a mapping doesn't
-        # describe its key: topological_order skips it, so its value would
-        # be dropped as well. Names are stringified because YAML loads
-        # keys such as true or 2024 as bool or int.
+        # Keys the block doesn't describe are carried through unchanged
+        # and never rotated (#67, operator decision on #67). They used to
+        # be refused (#46), and before that dropped: sops_add_secrets on a
+        # legacy file writes a block listing only the new keys, and the
+        # sops CLI can add '_'-prefixed keys no entry may describe. An
+        # entry that isn't a mapping doesn't describe its key either:
+        # topological_order skips it. Only names are reported, never values.
         def _described(key: Any) -> bool:
             return isinstance(meta_secrets, dict) and isinstance(
                 meta_secrets.get(key), dict
             )
 
-        undescribed = sorted(
-            str(key)
+        undescribed = [
+            key
             for key in decrypted
-            if key != "_meta_unencrypted" and not _described(key)
-        )
-        if undescribed:
-            raise ValueError(
-                "The _meta_unencrypted block does not describe "
-                f"{len(undescribed)} key(s) in this file: "
-                f"{', '.join(undescribed)}. Rotation rebuilds the file from "
-                "the block, so it would drop them; nothing was changed. "
-                "Describe them with sops_add_metadata (source 'external' "
-                "keeps a value; 'generated' replaces it on rotation), or "
-                "delete them, then rotate again. A key whose name doesn't "
-                "match ^[A-Z][A-Z0-9_]*$ can't be given an entry: rename "
-                f"it first {_rename_hint(decrypted)}."
-            )
+            if key != META_KEY and not _described(key)
+        ]
 
         now = datetime.now(UTC).isoformat()
         new_data: dict[str, Any] = {}
@@ -1748,10 +1767,17 @@ class SopsMcpServer:
         derived_plaintexts: list[str] = []
         weak: list[str] = []
 
-        order = topological_order(meta_secrets)
+        # An undescribed key counts as an unchanging source, so a derived
+        # entry built on one is kept rather than called dangling.
+        order = topological_order({
+            **meta_secrets,
+            **{key: {"source": "external"} for key in undescribed},
+        })
         changed: set[str] = set()
 
         for key in order:
+            if key in undescribed:
+                continue
             info = meta_secrets.get(key, {})
             source = info.get("source")
             if source == "generated":
@@ -1805,12 +1831,15 @@ class SopsMcpServer:
                 new_data[key] = decrypted[key]
                 preserved.append(key)
 
+        for key in undescribed:
+            new_data[key] = decrypted[key]
+
         new_data["_meta_unencrypted"] = self._meta_block(
             meta_secrets, domain, meta.get("version", 1)
         )
 
         encrypted_yaml = self.encryptor.encrypt(
-            new_data, domain, carried=decrypted.keys()
+            new_data, domain, carried=decrypted
         )
 
         summary_lines = ["Rotation complete:"]
@@ -1821,6 +1850,11 @@ class SopsMcpServer:
             summary_lines.append(f"  Recomputed (derived): {', '.join(recomputed)}")
         if preserved:
             summary_lines.append(f"  Preserved: {', '.join(preserved)}")
+        if undescribed:
+            summary_lines.append(
+                "  Kept unchanged (not described by the _meta_unencrypted "
+                f"block, so never rotated): {', '.join(undescribed)}"
+            )
 
         return _mutation_response(
             encrypted_yaml, summary_lines, derived_plaintexts, "changed"
@@ -1842,9 +1876,7 @@ class SopsMcpServer:
         meta = parsed.get("_meta_unencrypted", {})
         meta_secrets = meta.get("secrets", {}) if isinstance(meta, dict) else {}
 
-        existing_keys = {
-            k for k in parsed if k != "sops" and not k.startswith("_")
-        }
+        existing_keys = {k for k in parsed if k not in ("sops", META_KEY)}
 
         _validate_spec_shapes(secrets_list)
         new_key_names = [s["key_name"] for s in secrets_list]
@@ -1858,12 +1890,14 @@ class SopsMcpServer:
             )
 
         domain = self._resolve_domain(arguments, meta)
-        self._check_recipients(content, domain)
+        self._check_recipients(parsed, domain)
 
         decrypted = self.encryptor.decrypt(content, domain)
 
+        # '_'-prefixed keys are carried through too: they used to be
+        # dropped (#67, #83).
         existing_values = {
-            k: v for k, v in decrypted.items() if not k.startswith("_")
+            k: v for k, v in decrypted.items() if k != META_KEY
         }
         preserved = list(existing_values.keys())
 
@@ -1883,7 +1917,7 @@ class SopsMcpServer:
         )
 
         encrypted_yaml = self.encryptor.encrypt(
-            new_data, domain, carried=decrypted.keys()
+            new_data, domain, carried=decrypted
         )
 
         summary_lines = ["Secrets added:", *summary]
@@ -1901,9 +1935,10 @@ class SopsMcpServer:
             summary_lines.append(
                 "Note: the _meta_unencrypted block does not describe "
                 f"{len(undescribed)} key(s): {', '.join(undescribed)}. "
-                "sops_rotate_generated refuses this file until they are "
-                "described; describe them with sops_add_metadata (rename "
-                "any whose name doesn't match ^[A-Z][A-Z0-9_]*$ first, "
+                "sops_rotate_generated keeps them unchanged and never "
+                "rotates them; to record how they rotate, describe them "
+                "with sops_add_metadata (rename any whose name doesn't "
+                "match ^[A-Z][A-Z0-9_]*$ first, "
                 f"{_rename_hint(decrypted)})."
             )
 
@@ -2036,6 +2071,11 @@ class SopsMcpServer:
                     raise ValueError(
                         f"Derived metadata for {key_name} requires 'from'"
                     )
+                if not isinstance(from_key, str):
+                    raise ValueError(
+                        f"Derived metadata for {key_name}: 'from' must be "
+                        "a string"
+                    )
                 if from_key == key_name:
                     raise ValueError(
                         f"Derived secret {key_name} cannot reference itself"
@@ -2098,11 +2138,34 @@ class SopsMcpServer:
         # hint is used like any other tool's: _check_recipients is what
         # makes trusting it safe.
         domain = self._resolve_domain(arguments, meta if has_block else None)
-        self._check_recipients(content, domain)
+        self._check_recipients(parsed, domain)
 
         decrypted = self.encryptor.decrypt(content, domain)
 
         stale = sorted(str(k) for k in existing if k not in file_keys)
+
+        # A derived entry claims the key's value is derive(from). Warn, not
+        # refuse, where the value in the file doesn't bear that out (#83):
+        # it would not hold until `from` changes and the key is recomputed.
+        # Names only, never values.
+        mismatched: list[str] = []
+        unverified: list[str] = []
+        for key_name, entry in new_entries.items():
+            if entry["source"] != "derived":
+                continue
+            derivation = entry["derivation"]
+            holds = derivation_holds(
+                decrypted.get(derivation["from"]),
+                derivation["transform"],
+                decrypted.get(key_name),
+            )
+            if holds is False:
+                mismatched.append(
+                    f"{key_name} (from {derivation['from']}, "
+                    f"{derivation['transform']})"
+                )
+            elif holds is None:
+                unverified.append(key_name)
 
         new_data = {
             key: value
@@ -2117,7 +2180,7 @@ class SopsMcpServer:
         )
 
         encrypted_yaml = self.encryptor.encrypt(
-            new_data, domain, carried=decrypted.keys()
+            new_data, domain, carried=decrypted
         )
 
         summary_lines = ["Added metadata:"]
@@ -2129,6 +2192,22 @@ class SopsMcpServer:
         if described:
             summary_lines.append(
                 f"Kept existing entries: {', '.join(described)}"
+            )
+        if mismatched:
+            summary_lines.append(
+                "Warning: the current value of "
+                f"{', '.join(mismatched)} is not what its transform makes "
+                "of its source, so the recorded derivation does not hold "
+                "yet. It is recomputed when its source changes "
+                "(sops_rotate_generated, or sops_update_external on an "
+                "external source). If the key isn't meant to follow its "
+                "source, describe it as 'external' instead."
+            )
+        if unverified:
+            summary_lines.append(
+                "Note: could not check that the current value of "
+                f"{', '.join(unverified)} matches its derivation (its hash "
+                "is not in the form this server writes)."
             )
         if stale:
             summary_lines.append(
@@ -2198,9 +2277,7 @@ class SopsMcpServer:
 
         parsed = self._parse_for_mutation(content)
 
-        existing_keys = {
-            k for k in parsed if k != "sops" and not k.startswith("_")
-        }
+        existing_keys = {k for k in parsed if k not in ("sops", META_KEY)}
         missing = [k for k in key_names if k not in existing_keys]
         if missing:
             raise ValueError(
@@ -2223,29 +2300,32 @@ class SopsMcpServer:
                 )
 
         domain = self._resolve_domain(arguments, meta)
-        self._check_recipients(content, domain)
+        self._check_recipients(parsed, domain)
 
         decrypted = self.encryptor.decrypt(content, domain)
 
-        new_data: dict[str, Any] = {}
-        for key, value in decrypted.items():
-            if key.startswith("_"):
-                continue
-            if key in to_delete:
-                continue
-            new_data[key] = value
-
-        new_meta = {
-            k: v for k, v in meta_secrets.items() if k not in to_delete
+        # Every other root key is carried through, '_'-prefixed ones
+        # included (#67).
+        new_data: dict[str, Any] = {
+            key: value
+            for key, value in decrypted.items()
+            if key != META_KEY and key not in to_delete
         }
-        new_data["_meta_unencrypted"] = self._meta_block(
-            new_meta,
-            domain,
-            meta.get("version", 1) if isinstance(meta, dict) else 1,
-        )
+
+        # Written only where the file had one, as sops_rekey does: a block
+        # stamped onto a legacy file says nothing (#67).
+        if META_KEY in parsed:
+            new_meta = {
+                k: v for k, v in meta_secrets.items() if k not in to_delete
+            }
+            new_data[META_KEY] = self._meta_block(
+                new_meta,
+                domain,
+                meta.get("version", 1) if isinstance(meta, dict) else 1,
+            )
 
         encrypted_yaml = self.encryptor.encrypt(
-            new_data, domain, carried=decrypted.keys()
+            new_data, domain, carried=decrypted
         )
 
         summary = f"Deleted: {', '.join(sorted(to_delete))}"
@@ -2271,9 +2351,7 @@ class SopsMcpServer:
 
         parsed = self._parse_for_mutation(content)
 
-        existing_keys = {
-            k for k in parsed if k != "sops" and not k.startswith("_")
-        }
+        existing_keys = {k for k in parsed if k not in ("sops", META_KEY)}
         if old_name not in existing_keys:
             raise ValueError(f"Key {old_name!r} not found in file")
         if new_name in existing_keys:
@@ -2285,13 +2363,15 @@ class SopsMcpServer:
         meta_secrets = meta.get("secrets", {}) if isinstance(meta, dict) else {}
 
         domain = self._resolve_domain(arguments, meta)
-        self._check_recipients(content, domain)
+        self._check_recipients(parsed, domain)
 
         decrypted = self.encryptor.decrypt(content, domain)
 
+        # Every other root key is carried through, '_'-prefixed ones
+        # included (#67).
         new_data: dict[str, Any] = {}
         for key, value in decrypted.items():
-            if key.startswith("_"):
+            if key == META_KEY:
                 continue
             target_key = new_name if key == old_name else key
             new_data[target_key] = value
@@ -2314,14 +2394,16 @@ class SopsMcpServer:
             else:
                 new_meta[target_key] = entry
 
-        new_data["_meta_unencrypted"] = self._meta_block(
-            new_meta,
-            domain,
-            meta.get("version", 1) if isinstance(meta, dict) else 1,
-        )
+        # Written only where the file had one, as sops_rekey does (#67).
+        if META_KEY in parsed:
+            new_data[META_KEY] = self._meta_block(
+                new_meta,
+                domain,
+                meta.get("version", 1) if isinstance(meta, dict) else 1,
+            )
 
         encrypted_yaml = self.encryptor.encrypt(
-            new_data, domain, carried=decrypted.keys()
+            new_data, domain, carried=decrypted
         )
 
         summary_lines = [f"Renamed {old_name} -> {new_name}"]
@@ -2352,9 +2434,7 @@ class SopsMcpServer:
 
         parsed = self._parse_for_mutation(content)
 
-        existing_keys = {
-            k for k in parsed if k != "sops" and not k.startswith("_")
-        }
+        existing_keys = {k for k in parsed if k not in ("sops", META_KEY)}
         if key_name not in existing_keys:
             raise ValueError(f"Key {key_name!r} not found in file")
 
@@ -2371,14 +2451,17 @@ class SopsMcpServer:
             )
 
         domain = self._resolve_domain(arguments, meta)
-        self._check_recipients(content, domain)
+        self._check_recipients(parsed, domain)
 
         decrypted = self.encryptor.decrypt(content, domain)
 
         now = datetime.now(UTC).isoformat()
+        # Every other root key is carried through, '_'-prefixed ones
+        # included (#67). The block is always rewritten: an 'external'
+        # entry for key_name was required above, so the file has one.
         new_data: dict[str, Any] = {}
         for key, value in decrypted.items():
-            if key.startswith("_"):
+            if key == META_KEY:
                 continue
             new_data[key] = new_value if key == key_name else value
 
@@ -2423,7 +2506,7 @@ class SopsMcpServer:
         )
 
         encrypted_yaml = self.encryptor.encrypt(
-            new_data, domain, carried=decrypted.keys()
+            new_data, domain, carried=decrypted
         )
 
         summary_lines = [f"Updated external secret: {key_name}"]

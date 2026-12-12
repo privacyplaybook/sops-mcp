@@ -80,13 +80,15 @@ A generated secret's effective entropy is length × log2(charset size, after exc
 
 | Tool | What it does |
 |------|--------------|
-| `sops_rotate_generated` | Regenerate all `generated` secrets. Derived secrets whose source was rotated are recomputed; others are preserved. External secrets are preserved. Refuses a file holding keys its metadata block doesn't describe, naming them, rather than dropping them. |
+| `sops_rotate_generated` | Regenerate all `generated` secrets. Derived secrets whose source was rotated are recomputed; others are preserved. External secrets are preserved. Keys the metadata block doesn't describe are kept unchanged, never rotated, and named in the summary. |
 | `sops_add_secrets` | Add new secrets to an existing file. Supports all three sources. Rejects collisions with existing keys. |
 | `sops_update_external` | Replace the value of an `external` secret. Cascades to any derived secrets that reference it. Rejects attempts to update `generated` or `derived`. |
 | `sops_rename_secret` | Rename a key, preserving its value and metadata. Updates `from:` references in any derived secrets. |
 | `sops_delete_secrets` | Remove one or more keys. Rejects deleting a secret that another derived secret still references (unless the dependent is deleted in the same call). |
-| `sops_add_metadata` | Retrofit `_meta_unencrypted` onto a legacy SOPS file that lacks it, or describe the keys a partial block leaves out (`sops_add_secrets` on a legacy file writes one), which `sops_rotate_generated` refuses until they are described. Supports `generated`, `external`, and `derived` entries. Existing entries are kept, never replaced, and the summary names any for keys no longer in the file. A key whose name doesn't match `^[A-Z][A-Z0-9_]*$` must be renamed first. |
+| `sops_add_metadata` | Retrofit `_meta_unencrypted` onto a legacy SOPS file that lacks it, or describe the keys a partial block leaves out (`sops_add_secrets` on a legacy file writes one), so that `sops_rotate_generated` knows how to rotate them (until then it keeps them unchanged). Supports `generated`, `external`, and `derived` entries. Existing entries are kept, never replaced, and the summary names any for keys no longer in the file. A key whose name doesn't match `^[A-Z][A-Z0-9_]*$` must be renamed first. A `derived` entry whose current value isn't what its transform makes of its source is recorded with a warning. |
 | `sops_rekey` | Re-encrypt a file onto its domain's current recipient list. Run this after a domain's recipients change, or to clear a "recipients do not match" refusal. Requires an explicit `domain`. Leaves a legacy file without a metadata block untouched in that respect, so `sops_add_metadata` still works on it. |
+
+Every mutation tool carries the file's other root keys through unchanged, including `_`-prefixed keys the sops CLI may have written (a `*_unencrypted` one stays in the clear, as it was). Only `sops_add_secrets` writes a `_meta_unencrypted` block onto a file that had none, for the entries it adds. A file with a root key YAML reads as a number, boolean or null (an unquoted `123:`) is refused with an error naming it: sops can't decrypt such a file either.
 
 Every tool takes a `domain` argument except `sops_list_domains`, which needs none. It is optional everywhere but `sops_rekey`, where it is required because the call changes who can read the file. See [Key domains](#key-domains).
 
