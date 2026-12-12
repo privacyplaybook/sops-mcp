@@ -125,8 +125,10 @@ def check_lock_agreement(root: str) -> list[str]:
                         f"but {LOCK_FILE} records {locked}"
                     )
 
-    for base in sorted(set(lock_data) - seen):
-        errors.append(f"{LOCK_FILE}: {base} is not used by any FROM line")
+    errors.extend(
+        f"{LOCK_FILE}: {base} is not used by any FROM line"
+        for base in sorted(set(lock_data) - seen)
+    )
     return errors
 
 
@@ -207,6 +209,7 @@ def cosign_verify(image_with_digest: str) -> tuple[bool, str]:
         try:
             result = subprocess.run(
                 args, capture_output=True, text=True, timeout=COSIGN_TIMEOUT,
+                check=False,
             )
         except FileNotFoundError:
             return False, "cosign not installed"
@@ -227,11 +230,11 @@ def cosign_verify(image_with_digest: str) -> tuple[bool, str]:
 def _cosign_ref(ref: str, digest: str) -> str:
     """The fully qualified ref@digest cosign needs for a lock key."""
     parts = ref.split("/")
-    if "." not in parts[0] and len(parts) <= 2:
+    if "." not in parts[0] and len(parts) <= 2:  # noqa: PLR2004 - [namespace/]name
         # Docker Hub image
         repo = ref if "/" in ref else f"library/{ref}"
         return f"docker.io/{repo.split(':')[0]}@{digest}"
-    return f"{ref.split(':')[0]}@{digest}"
+    return f"{ref.split(':', 1)[0]}@{digest}"
 
 
 def check_cosign_signatures(root: str) -> list[str]:

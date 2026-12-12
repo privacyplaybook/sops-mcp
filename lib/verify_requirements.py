@@ -35,9 +35,9 @@ def parse_in_packages(in_file: str) -> list[str]:
     """Extract package names from a .in file (ignoring comments/options)."""
     packages = []
     with open(in_file) as f:
-        for line in f:
-            line = line.strip()
-            if not line or line.startswith("#") or line.startswith("-"):
+        for raw in f:
+            line = raw.strip()
+            if not line or line.startswith(("#", "-")):
                 continue
             # Extract package name (before any version specifier)
             name = re.split(r"[><=!;\[]", line)[0].strip().lower()
@@ -51,7 +51,7 @@ def parse_in_packages(in_file: str) -> list[str]:
 def verify_lockfile(in_file: str) -> tuple[bool, list[str]]:
     """Verify a lockfile's integrity. Returns (ok, list_of_errors)."""
     lock_file = in_file.removesuffix(".in") + ".lock.txt"
-    errors = []
+    errors: list[str] = []
 
     if not os.path.exists(lock_file):
         return False, [f"Missing lockfile: {lock_file}"]
@@ -72,9 +72,11 @@ def verify_lockfile(in_file: str) -> tuple[bool, list[str]]:
 
     # Check 1: All packages in .in appear in lockfile
     in_packages = parse_in_packages(in_file)
-    for pkg in in_packages:
-        if pkg not in pinned_packages:
-            errors.append(f"Package '{pkg}' from {in_file} not found in {lock_file}")
+    errors.extend(
+        f"Package '{pkg}' from {in_file} not found in {lock_file}"
+        for pkg in in_packages
+        if pkg not in pinned_packages
+    )
 
     # Check 2: All pinned packages have hashes
     missing_hashes = pinned_packages - has_hash
@@ -122,7 +124,7 @@ def main():
         print(f"Checking {in_file}...")
         ok, errors = verify_lockfile(in_file)
         if ok:
-            print(f"  OK")
+            print("  OK")
         else:
             for err in errors:
                 print(f"  ERROR: {err}")

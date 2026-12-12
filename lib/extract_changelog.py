@@ -43,7 +43,7 @@ def extract(text: str, version: str) -> str | None:
 
 
 def main() -> int:
-    if len(sys.argv) != 2:
+    if len(sys.argv) != 2:  # noqa: PLR2004 - exactly one argument: the version
         print("usage: extract_changelog.py <version>", file=sys.stderr)
         return 2
     version = sys.argv[1].lstrip("v")

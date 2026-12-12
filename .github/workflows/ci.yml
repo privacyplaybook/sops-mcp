@@ -47,7 +47,7 @@ jobs:
         run: pip install -e ".[dev]"
 
       - name: Lint
-        run: ruff check src/ tests/
+        run: ruff check src/ tests/ lib/
 
       # This package had never been type-checked — no [tool.mypy], no mypy in
       # the dev extra, no step. That is the whole reason for this job: it
@@ -59,7 +59,7 @@ jobs:
       # Config, and why it is not `strict = true` yet: [tool.mypy] in
       # pyproject.toml.
       - name: Type check
-        run: mypy src/
+        run: mypy src/ lib/
 
       - name: Test
         run: pytest tests/ -v

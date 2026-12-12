@@ -152,6 +152,17 @@ ignore = [
     "PLR2004",  # magic values are fine in assertions
     "PLC0415",  # local imports keep some tests self-contained
 ]
+# lib/ holds standalone CLI scripts run by CI and the Dockerfile, not a package.
+"lib/*" = [
+    "T201",     # print is the scripts' output: what CI logs and builds show
+    "INP001",   # run as `python lib/<script>.py`, never imported as a package
+]
+# Left as-is for #54/#82, which rework this script. S113 (no request timeout)
+# is a real gap, but adding a timeout changes behaviour, so it belongs there.
+"lib/pin_base_images.py" = [
+    "E501", "F541", "FLY002", "PLR1714", "PLR1736", "PLR2004", "RET505",
+    "RUF059", "S113",
+]
 
 [tool.mypy]
 python_version = "3.11"
@@ -172,3 +183,10 @@ warn_unused_ignores = true
 # Getting to strict is worth doing and is its own change — mostly
 # parameterising `dict` and annotating three helpers. The sibling repo
 # docker-ro-mcp runs strict and is the shape to copy.
+
+# lib/pin_base_images.py imports requests, which is neither a dependency nor
+# in the dev extra: it is a maintainer tool run by hand. Without this, mypy
+# fails on the missing stubs. Its calls are left untyped, as they already were.
+[[tool.mypy.overrides]]
+module = ["requests", "requests.*"]
+ignore_missing_imports = true
