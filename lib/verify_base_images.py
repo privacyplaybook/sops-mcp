@@ -23,9 +23,26 @@ import re
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
+from typing import Any, NamedTuple
 
-FROM_RE = re.compile(
-    r"^FROM\s+(\S+)",
+# Every FROM line, as Docker reads it: the keyword, any flags
+# (--platform=...), the image reference, and the rest of the line. The rest
+# is matched loosely so that no FROM line escapes the checks; whether it can
+# be rewritten (pin_base_images.py) is decided by REWRITABLE_TAIL_RE.
+FROM_LINE_RE = re.compile(
+    r"^(?P<keyword>FROM\s+)"       # FROM keyword
+    r"(?P<flags>(?:--\S+\s+)*)"    # optional flags, e.g. --platform=...
+    r"(?P<ref>\S+)"                # image reference
+    r"(?P<tail>.*)$",              # alias, comment, anything else
+    re.IGNORECASE,
+)
+# The tail of a FROM line pin_base_images.py can rewrite: an optional
+# AS alias and an optional comment.
+REWRITABLE_TAIL_RE = re.compile(
+    r"^(?P<alias>\s+AS\s+\S+)?"    # optional AS alias
+    r"(?P<comment>\s*#.*)?"        # optional comment
+    r"\s*$",
     re.IGNORECASE,
 )
 
@@ -47,28 +64,143 @@ COSIGN_HINT = (
 
 def find_dockerfiles(root: str) -> list[str]:
     patterns = ["**/Dockerfile", "**/Dockerfile.*", "**/Dockerfile_*"]
-    files = set()
+    files: set[str] = set()
     for pattern in patterns:
         files.update(glob.glob(os.path.join(root, pattern), recursive=True))
     return sorted(files)
 
 
-def check_digest_pins(root: str) -> list[str]:
-    """Check all FROM lines have @sha256: digests. Returns list of errors."""
-    errors = []
+class FromRef(NamedTuple):
+    """One FROM line's image reference.
+
+    `base` is the reference without any digest: everything before the
+    first '@'. `digest` is set only when the reference is properly pinned
+    (`<base>@sha256:<64 hex>`); for an unpinned or malformed one it is
+    None, and the base is still everything before the '@'.
+    """
+
+    path: str      # the Dockerfile, as found under the root
+    lineno: int    # 1-based
+    line: str      # the line as read, newline included
+    image_ref: str
+    base: str
+    digest: str | None
+
+    def rewrite(self, new_ref: str) -> str | None:
+        """The line with its image reference replaced, or None.
+
+        None when the line has more than an AS alias and a comment after
+        the reference, which pin_base_images.py leaves alone. The rewritten
+        line ends in a single newline; trailing whitespace outside a comment
+        is dropped.
+        """
+        m = FROM_LINE_RE.match(self.line)
+        if not m:
+            return None
+        tail = REWRITABLE_TAIL_RE.match(m.group("tail"))
+        if not tail:
+            return None
+        return (
+            f"{m.group('keyword')}{m.group('flags')}{new_ref}"
+            f"{tail.group('alias') or ''}{tail.group('comment') or ''}\n"
+        )
+
+
+def parse_from_line(path: str, lineno: int, line: str) -> FromRef | None:
+    """Parse one Dockerfile line; None unless it is a FROM line to check.
+
+    scratch and ARG-based refs ($VAR, ${VAR}) are skipped: they name no
+    image that can be pinned.
+    """
+    m = FROM_LINE_RE.match(line)
+    if not m:
+        return None
+    image_ref = m.group("ref")
+    if image_ref.lower() == "scratch" or image_ref.startswith("$"):
+        return None
+    pinned = PINNED_RE.match(image_ref)
+    if pinned:
+        return FromRef(
+            path, lineno, line, image_ref,
+            pinned.group("base"), pinned.group("digest"),
+        )
+    return FromRef(path, lineno, line, image_ref, image_ref.split("@", 1)[0], None)
+
+
+def iter_from_refs(root: str) -> Iterator[FromRef]:
+    """Every checked FROM reference in every Dockerfile under `root`.
+
+    The one FROM-line parser for both this script and pin_base_images.py,
+    in Dockerfile then line order.
+    """
     for df in find_dockerfiles(root):
-        relpath = os.path.relpath(df, root)
         with open(df) as f:
             for i, line in enumerate(f, 1):
-                m = FROM_RE.match(line)
-                if not m:
-                    continue
-                image_ref = m.group(1)
-                # Skip scratch and ARG-based refs
-                if image_ref.lower() == "scratch" or image_ref.startswith("$"):
-                    continue
-                if not PINNED_RE.match(image_ref):
-                    errors.append(f"{relpath}:{i}: {image_ref} is not digest-pinned")
+                ref = parse_from_line(df, i, line)
+                if ref is not None:
+                    yield ref
+
+
+def _digest_pin_errors(root: str, refs: list[FromRef]) -> list[str]:
+    return [
+        f"{os.path.relpath(r.path, root)}:{r.lineno}: "
+        f"{r.image_ref} is not digest-pinned"
+        for r in refs
+        if r.digest is None
+    ]
+
+
+def check_digest_pins(root: str) -> list[str]:
+    """Check all FROM lines have @sha256: digests. Returns list of errors."""
+    return _digest_pin_errors(root, list(iter_from_refs(root)))
+
+
+def load_lock(root: str) -> tuple[dict[str, Any] | None, list[str]]:
+    """Read base-images.lock.json once: (lock data, errors).
+
+    The data is None, with one error, when the file is missing, unreadable,
+    not JSON, or not a JSON object.
+    """
+    lock_path = os.path.join(root, LOCK_FILE)
+    if not os.path.exists(lock_path):
+        return None, [f"{LOCK_FILE} not found"]
+    try:
+        with open(lock_path) as f:
+            lock_data = json.load(f)
+    except (OSError, ValueError) as e:
+        return None, [f"{LOCK_FILE} could not be read: {e}"]
+    if not isinstance(lock_data, dict):
+        return None, [f"{LOCK_FILE} is not a JSON object"]
+    return lock_data, []
+
+
+def _lock_agreement_errors(
+    root: str, refs: list[FromRef], lock_data: dict[str, Any]
+) -> list[str]:
+    errors = []
+    seen = set()
+    for r in refs:
+        # Unpinned: check_digest_pins reports it. Count the image as used
+        # so its lock entry is not reported a second time.
+        seen.add(r.base)
+        if r.digest is None:
+            continue
+        where = f"{os.path.relpath(r.path, root)}:{r.lineno}"
+        entry = lock_data.get(r.base)
+        if entry is None:
+            errors.append(f"{where}: {r.base} is not in {LOCK_FILE}")
+            continue
+        locked = entry.get("digest") if isinstance(entry, dict) else None
+        if locked != r.digest:
+            errors.append(
+                f"{where}: {r.base} is pinned to {r.digest}, "
+                f"but {LOCK_FILE} records {locked}"
+            )
+
+    errors.extend(
+        f"{LOCK_FILE}: {base} is not used by any FROM line"
+        for base in sorted(set(lock_data) - seen)
+    )
     return errors
 
 
@@ -80,56 +212,10 @@ def check_lock_agreement(root: str) -> list[str]:
     that are not digest-pinned are left to check_digest_pins. Returns a
     list of errors.
     """
-    lock_path = os.path.join(root, LOCK_FILE)
-    if not os.path.exists(lock_path):
-        return [f"{LOCK_FILE} not found"]
-    try:
-        with open(lock_path) as f:
-            lock_data = json.load(f)
-    except (OSError, ValueError) as e:
-        return [f"{LOCK_FILE} could not be read: {e}"]
-    if not isinstance(lock_data, dict):
-        return [f"{LOCK_FILE} is not a JSON object"]
-
-    errors = []
-    seen = set()
-    for df in find_dockerfiles(root):
-        relpath = os.path.relpath(df, root)
-        with open(df) as f:
-            for i, line in enumerate(f, 1):
-                m = FROM_RE.match(line)
-                if not m:
-                    continue
-                image_ref = m.group(1)
-                # Same skips as check_digest_pins.
-                if image_ref.lower() == "scratch" or image_ref.startswith("$"):
-                    continue
-                pinned = PINNED_RE.match(image_ref)
-                if not pinned:
-                    # Unpinned: check_digest_pins reports it. Count the image
-                    # as used so its lock entry is not reported a second time.
-                    seen.add(image_ref.split("@", 1)[0])
-                    continue
-                base, digest = pinned.group("base"), pinned.group("digest")
-                seen.add(base)
-                entry = lock_data.get(base)
-                if entry is None:
-                    errors.append(
-                        f"{relpath}:{i}: {base} is not in {LOCK_FILE}"
-                    )
-                    continue
-                locked = entry.get("digest") if isinstance(entry, dict) else None
-                if locked != digest:
-                    errors.append(
-                        f"{relpath}:{i}: {base} is pinned to {digest}, "
-                        f"but {LOCK_FILE} records {locked}"
-                    )
-
-    errors.extend(
-        f"{LOCK_FILE}: {base} is not used by any FROM line"
-        for base in sorted(set(lock_data) - seen)
-    )
-    return errors
+    lock_data, errors = load_lock(root)
+    if lock_data is None:
+        return errors
+    return _lock_agreement_errors(root, list(iter_from_refs(root)), lock_data)
 
 
 # The signer each registry's images must carry, as (certificate identity,
@@ -237,17 +323,15 @@ def _cosign_ref(ref: str, digest: str) -> str:
     return f"{ref.split(':', 1)[0]}@{digest}"
 
 
-def check_cosign_signatures(root: str) -> list[str]:
+def check_cosign_signatures(lock_data: dict[str, Any]) -> list[str]:
     """Verify every lock entry's digest against its pinned signer.
 
     Returns a list of errors. Every base image must verify: an entry the
     lock records as unsigned is an error too, so `"cosign_signed": false`
-    can't be used to skip the check. Runs only once check_lock_agreement
-    has passed, so the lock is a JSON object of entries with digests.
+    can't be used to skip the check. `lock_data` is the lock as load_lock
+    read it, once check_digest_pins and check_lock_agreement have passed
+    on it, so it is a JSON object of entries with digests.
     """
-    with open(os.path.join(root, LOCK_FILE)) as f:
-        lock_data = json.load(f)
-
     errors = []
     for ref, info in sorted(lock_data.items()):
         if not info.get("cosign_signed"):
@@ -272,9 +356,14 @@ def main(root: str | None = None) -> int:
         ).stdout.strip()
     os.chdir(root)
 
+    # Parse the Dockerfiles and read the lock once; every check below works
+    # from the same data.
+    refs = list(iter_from_refs(root))
+    lock_data, lock_errors = load_lock(root)
+
     # Check 1: Digest pins (mandatory)
     print("Checking digest pins...")
-    errors = check_digest_pins(root)
+    errors = _digest_pin_errors(root, refs)
     if errors:
         for err in errors:
             print(f"  ERROR: {err}")
@@ -285,7 +374,8 @@ def main(root: str | None = None) -> int:
     # check below verifies the lock's digests, so a stale lock would have
     # it vouch for images the Dockerfile no longer uses.
     print(f"\nChecking Dockerfile digests against {LOCK_FILE}...")
-    lock_errors = check_lock_agreement(root)
+    if lock_data is not None:
+        lock_errors = _lock_agreement_errors(root, refs, lock_data)
     if lock_errors:
         for err in lock_errors:
             print(f"  ERROR: {err}")
@@ -296,11 +386,11 @@ def main(root: str | None = None) -> int:
     # on a malformed lock this would crash, and on a stale lock or an
     # unpinned FROM it would verify digests the Dockerfile does not use.
     print("\nChecking cosign signatures...")
-    if errors or lock_errors:
+    cosign_errors: list[str] = []
+    if errors or lock_errors or lock_data is None:
         print("  Skipped until the checks above pass.")
-        cosign_errors = []
     else:
-        cosign_errors = check_cosign_signatures(root)
+        cosign_errors = check_cosign_signatures(lock_data)
         if cosign_errors:
             for err in cosign_errors:
                 print(f"  ERROR: {err}")
