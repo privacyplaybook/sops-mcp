@@ -425,6 +425,44 @@ async def test_rotate_keeps_a_derivation_built_on_an_undescribed_key(server):
     assert "Preserved: LEGACY_HASH" in _summary(result)
 
 
+def _sops_cli_encrypt(plaintext, domain, tmp_path):
+    """Encrypt plaintext YAML with the sops CLI, as a user would."""
+    plain = tmp_path / "plain.yaml"
+    plain.write_text(plaintext)
+    config = tmp_path / "empty-sops-config.yaml"
+    config.write_text("")
+    return subprocess.run(
+        ["sops", "--config", str(config), "encrypt",
+         "--age", domain.age_argument, "--input-type", "yaml",
+         "--output-type", "yaml", str(plain)],
+        capture_output=True, text=True, check=True,
+    ).stdout
+
+
+async def test_carried_keys_keep_float_types_sops_wrote(server, tmp_path):
+    # An unmanaged key written by the sops CLI as a whole-number or
+    # infinite float, and a plaintext int, keep their type and value
+    # through a mutation: decrypt's float restoration (#86) feeds the
+    # unchanged-value check the carried keys pass (#67).
+    content = _sops_cli_encrypt(
+        "API_KEY: ext-value-1\n_RATIO: 5.0\n_CEIL: .inf\n"
+        "_port_unencrypted: 8080\n",
+        _domain(server), tmp_path,
+    )
+    result = await server._add_secrets({
+        "encrypted_content": content,
+        "secrets": [{"key_name": "NEW", "source": "generated"}],
+    })
+    raw = yaml.safe_load(result[0].text)
+    assert raw["_RATIO"].endswith(",type:float]")
+    assert raw["_CEIL"].endswith(",type:float]")
+    assert raw["_port_unencrypted"] == 8080
+    after = _decrypt(server, result)
+    assert type(after["_RATIO"]) is float
+    assert after["_RATIO"] == 5.0
+    assert after["_CEIL"] == float("inf")
+
+
 async def test_update_external_still_refuses_a_new_plaintext_value(server):
     """Carrying a '*_unencrypted' key unchanged is not a way to write a new
     value into it: the encrypt() guard still refuses that."""
@@ -769,14 +807,27 @@ async def test_a_mutation_parses_the_file_once(server, monkeypatch):
     created = await server._create_secrets({
         "secrets": [{"key_name": "A", "source": "generated"}],
     })
-    count = {"n": 0}
+    # decrypt parses the file once more, to take float types back from
+    # its ENC tags (#86); that parse is decrypt's own and counted apart.
+    count = {"n": 0, "in_decrypt": 0}
+    inside = {"decrypt": False}
     real = sops_module.load_sops_yaml
+    real_decrypt = server.encryptor.decrypt
 
     def counting(content):
-        count["n"] += 1
+        count["in_decrypt" if inside["decrypt"] else "n"] += 1
         return real(content)
+
+    def decrypting(*args, **kwargs):
+        inside["decrypt"] = True
+        try:
+            return real_decrypt(*args, **kwargs)
+        finally:
+            inside["decrypt"] = False
 
     monkeypatch.setattr(sops_module, "load_sops_yaml", counting)
     monkeypatch.setattr(server_module, "load_sops_yaml", counting)
+    monkeypatch.setattr(server.encryptor, "decrypt", decrypting)
     await server._rotate_generated({"encrypted_content": created[0].text})
     assert count["n"] == 1
+    assert count["in_decrypt"] == 1
