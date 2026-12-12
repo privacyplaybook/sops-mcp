@@ -197,7 +197,9 @@ def _represent_quoted_str(dumper: yaml.SafeDumper, value: str) -> yaml.Node:
 _QuotedStrDumper.add_representer(str, _represent_quoted_str)
 
 
-_INT64 = range(-(2**63), 2**63)
+# The int64 range, in which sops keeps an int exactly.
+_INT64_MIN = -(2**63)
+_INT64_MAX = 2**63 - 1
 
 # What sops prints when its JSON encoder meets an infinite or NaN float.
 _JSON_NONFINITE_RE = r"json: unsupported value: (?:[+-]Inf|NaN)"
@@ -213,9 +215,7 @@ def _parse_stored_int(text: str) -> _StoredInt | float:
     of an int that `_check_numbers` refuses as new input.
     """
     value = _StoredInt(text)
-    # int(): range's O(1) membership test is only for exact ints, and an
-    # int subclass would be compared against every member.
-    return value if int(value) in _INT64 else float(text)
+    return value if _INT64_MIN <= value <= _INT64_MAX else float(text)
 
 
 def _check_numbers(value: Any) -> None:
@@ -233,7 +233,7 @@ def _check_numbers(value: Any) -> None:
             _check_numbers(item)
     elif isinstance(value, bool):
         return
-    elif isinstance(value, int) and value not in _INT64:
+    elif isinstance(value, int) and not _INT64_MIN <= value <= _INT64_MAX:
         raise SopsError(
             "an integer is outside the 64-bit range sops can store; "
             "store it as a string"

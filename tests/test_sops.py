@@ -7,7 +7,13 @@ import stat
 import pytest
 import yaml
 
-from sops_mcp.sops import _make_secure_tempdir, load_sops_yaml
+from sops_mcp.sops import (
+    SopsError,
+    _check_numbers,
+    _make_secure_tempdir,
+    _parse_stored_int,
+    load_sops_yaml,
+)
 
 
 def test_tempdir_is_0700_and_cleanable(tmp_path):
@@ -106,3 +112,20 @@ def test_load_sops_yaml_special_floats():
 
 def test_load_sops_yaml_leaves_safe_loader_alone():
     assert yaml.safe_load("k: yes\n")["k"] is True
+
+
+@pytest.mark.parametrize("value", [2**63 - 1, -(2**63)])
+def test_int64_bounds_are_kept_as_ints(value):
+    parsed = _parse_stored_int(str(value))
+    assert isinstance(parsed, int)
+    assert parsed == value
+    _check_numbers({"N": value})
+
+
+@pytest.mark.parametrize("value", [2**63, -(2**63) - 1])
+def test_ints_past_int64_bounds_are_floats_or_refused(value):
+    parsed = _parse_stored_int(str(value))
+    assert isinstance(parsed, float)
+    assert parsed == float(value)
+    with pytest.raises(SopsError, match="64-bit range"):
+        _check_numbers({"N": [value]})
