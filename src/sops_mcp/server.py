@@ -2148,17 +2148,27 @@ class SopsMcpServer:
         # refuse, where the value in the file doesn't bear that out (#83):
         # it would not hold until `from` changes and the key is recomputed.
         # Names only, never values.
+        # A salted check runs PBKDF2, so it runs off the event loop.
+        derived_entries = [
+            (key_name, entry["derivation"])
+            for key_name, entry in new_entries.items()
+            if entry["source"] == "derived"
+        ]
+        verdicts = await asyncio.to_thread(
+            lambda: [
+                derivation_holds(
+                    decrypted.get(derivation["from"]),
+                    derivation["transform"],
+                    decrypted.get(key_name),
+                )
+                for key_name, derivation in derived_entries
+            ]
+        )
         mismatched: list[str] = []
         unverified: list[str] = []
-        for key_name, entry in new_entries.items():
-            if entry["source"] != "derived":
-                continue
-            derivation = entry["derivation"]
-            holds = derivation_holds(
-                decrypted.get(derivation["from"]),
-                derivation["transform"],
-                decrypted.get(key_name),
-            )
+        for (key_name, derivation), holds in zip(
+            derived_entries, verdicts, strict=True
+        ):
             if holds is False:
                 mismatched.append(
                     f"{key_name} (from {derivation['from']}, "

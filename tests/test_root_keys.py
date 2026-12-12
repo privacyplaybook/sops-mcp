@@ -735,9 +735,18 @@ def test_derivation_holds():
         "$pbkdf2-sha512$99999999$c2FsdA$aGFzaA",  # too many rounds to try
         "$pbkdf2-sha512$310000$!!$aGFzaA",
         "$pbkdf2-sha512$310000$c2FsdA$",
+        # The derived length is fixed at 64 bytes, never read from the
+        # hash: a longer one would multiply PBKDF2's work (review #96).
+        "$pbkdf2-sha512$1000$c2FsdA$" + "A" * 87_382,
+        "$pbkdf2-sha512$1000$c2FsdA$aGFzaA",  # shorter than 64 bytes
+        "$pbkdf2-sha512$1000$" + "A" * 200 + "$" + "A" * 86,  # huge salt
     ],
 )
-def test_verify_authelia_hash_cannot_tell(encoded):
+def test_verify_authelia_hash_cannot_tell(encoded, monkeypatch):
+    def no_pbkdf2(*_args, **_kwargs):
+        raise AssertionError("pbkdf2 ran")
+
+    monkeypatch.setattr("sops_mcp.authelia_hash.hashlib.pbkdf2_hmac", no_pbkdf2)
     assert verify_authelia_pbkdf2_hash("x", encoded) is None
 
 

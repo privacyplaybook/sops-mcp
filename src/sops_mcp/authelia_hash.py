@@ -30,6 +30,13 @@ def generate_authelia_pbkdf2_hash(password: str) -> str:
 # Authelia's own default is 310000.
 MAX_VERIFY_ITERATIONS = 1_000_000
 
+# The hash and salt sizes verify_authelia_pbkdf2_hash accepts. PBKDF2's cost
+# grows with the derived length as well as the iterations, so the length
+# is fixed at the 64 bytes Authelia and this module write, not taken from
+# the hash being checked.
+HASH_BYTES = 64
+MAX_SALT_BYTES = 64
+
 
 def _adapted_b64decode(text: str) -> bytes:
     """Invert :func:`_adapted_b64encode`."""
@@ -41,8 +48,10 @@ def verify_authelia_pbkdf2_hash(password: str, encoded: str) -> bool | None:
     """Whether `encoded` is an Authelia PBKDF2-SHA512 hash of `password`.
 
     Returns None when it can't tell: the hash is not in the
-    ``$pbkdf2-sha512$<iterations>$<salt>$<hash>`` form this module writes,
-    or asks for more than MAX_VERIFY_ITERATIONS.
+    ``$pbkdf2-sha512$<iterations>$<salt>$<hash>`` form this module writes
+    (a 64-byte hash, a salt of at most 64 bytes), or asks for more than
+    MAX_VERIFY_ITERATIONS. The bounds keep a crafted value from making the
+    check arbitrarily expensive.
     """
     try:
         lead, scheme, rounds, salt_text, hash_text = encoded.split("$")
@@ -58,9 +67,9 @@ def verify_authelia_pbkdf2_hash(password: str, encoded: str) -> bool | None:
         expected = _adapted_b64decode(hash_text)
     except ValueError:
         return None
-    if not expected:
+    if len(expected) != HASH_BYTES or len(salt) > MAX_SALT_BYTES:
         return None
     actual = hashlib.pbkdf2_hmac(
-        "sha512", password.encode(), salt, iterations, dklen=len(expected)
+        "sha512", password.encode(), salt, iterations, dklen=HASH_BYTES
     )
     return hmac.compare_digest(actual, expected)
