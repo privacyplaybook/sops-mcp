@@ -7,7 +7,7 @@ import re
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from typing import Any
 
 import yaml
@@ -346,8 +346,11 @@ def _check_flat_root_keys(data: Any, carried: Collection[Any]) -> None:
     Keys in `carried` came out of the file being re-encrypted and pass as
     they are, so a legacy file made with the sops CLI, whose keys need not
     follow the pattern, can still be rekeyed, renamed or trimmed. The one
-    exception is a key ending in the unencrypted suffix, which is always
-    refused.
+    exception is a key ending in the unencrypted suffix: it passes only when
+    `carried` is a mapping of the file's decrypted values and the key keeps
+    the value it came with (#67). Such a value was already plaintext in the
+    file, so writing it back unchanged leaves nothing new in the clear; a
+    new value for it is always refused.
     """
     if not isinstance(data, dict):
         raise SopsError("refusing to encrypt: data is not a mapping")
@@ -355,8 +358,11 @@ def _check_flat_root_keys(data: Any, carried: Collection[Any]) -> None:
         if key == META_KEY:
             continue
         if isinstance(key, str) and key.endswith(UNENCRYPTED_SUFFIX):
-            # sops would leave this value in the clear. Never excused by
-            # `carried`: a handler may be writing a new value into it.
+            # sops would leave this value in the clear. Excused only for
+            # the value the file already held in the clear: a handler may
+            # be writing a new value into it.
+            if _carried_unchanged(key, data[key], carried):
+                continue
             raise SopsError(
                 f"refusing to encrypt: key {_shown(key)} ends in "
                 f"{UNENCRYPTED_SUFFIX!r}, so its value would be stored in "
@@ -369,6 +375,18 @@ def _check_flat_root_keys(data: Any, carried: Collection[Any]) -> None:
                 f"refusing to encrypt: invalid key name {_shown(key)}. Key "
                 "names must match ^[A-Z][A-Z0-9_]*$."
             )
+
+
+def _carried_unchanged(key: str, value: Any, carried: Collection[Any]) -> bool:
+    """Whether `key` is written back with exactly the value it was read with.
+
+    Types are compared too, so a carried "1" doesn't excuse a new 1 (or
+    True, which equals 1).
+    """
+    if not isinstance(carried, Mapping) or key not in carried:
+        return False
+    original = carried[key]
+    return type(original) is type(value) and original == value
 
 
 # How much of a refused key an error message quotes.
@@ -494,8 +512,11 @@ def recipients_of(encrypted_content: str) -> tuple[str, ...]:
     added recipient entry without a matching wrapped data key simply fails
     to decrypt, and a removed one only revokes its own access.
     """
-    envelope = _envelope_of(encrypted_content)
+    return recipients_from(_envelope_of(encrypted_content))
 
+
+def recipients_from(envelope: dict) -> tuple[str, ...]:
+    """:func:`recipients_of`, for an envelope already in hand."""
     entries = envelope.get("age") or []
     if not isinstance(entries, list):
         raise SopsError("the 'sops.age' metadata block is malformed.")
@@ -571,7 +592,9 @@ class SopsEncryptor:
             carried: Root keys taken from the file being re-encrypted.
                   Under the suffix rule every other root key must be a
                   valid key name or `_meta_unencrypted`, or SopsError is
-                  raised before sops runs.
+                  raised before sops runs. Pass the decrypted mapping
+                  itself to let a key ending in '_unencrypted' through
+                  with the value it already had.
 
         Returns:
             SOPS-encrypted YAML string.

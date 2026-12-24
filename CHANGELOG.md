@@ -9,8 +9,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-These affect only files written with the sops CLI: sops-mcp itself stores
-strings.
+- **Mutation tools keep root keys they don't manage (#67, #83).**
+  `sops_add_secrets`, `sops_delete_secrets`, `sops_rename_secret`,
+  `sops_update_external`, `sops_rekey` and `sops_rotate_generated` used to
+  drop `_`-prefixed root keys silently; they now carry them through
+  unchanged, and `sops_delete_secrets` and `sops_rename_secret` can name
+  one. A `*_unencrypted` key the file held in the clear is written back in
+  the clear with its value unchanged; a new value for one is still refused.
+- **`sops_rotate_generated` keeps keys its metadata doesn't describe**,
+  unchanged and never rotated, and names them in the summary, instead of
+  refusing the file (#46). A derived entry built on such a key is kept.
+- **A non-string root key is a clear error.** A file with an unquoted
+  `123:`, `true:` or `~:` root key (which sops itself can't decrypt) used to
+  fail with "Internal error"; every mutation tool now refuses it naming the
+  key, and `sops_list_secrets` lists it.
+- **No empty metadata block on a legacy file.** `sops_delete_secrets` and
+  `sops_rename_secret` no longer stamp an empty `_meta_unencrypted` block
+  onto a file that had none, as `sops_rekey` already didn't.
+- **`sops_add_metadata` checks a `derived` entry against the file**: if the
+  key's current value isn't what the transform makes of its source, the
+  entry is still recorded, with a warning naming it (never its value).
+- **Spec field types.** A derived spec whose `from` or `transform` isn't a
+  string, or a generated spec whose `length` isn't an integer, is refused
+  with a clear error instead of an internal one (direct handler calls only:
+  the input schema already types these fields).
+- Each mutation parses the file once less (#35).
+
+The next three affect only files written with the sops CLI: sops-mcp
+itself stores strings.
 
 - **A key named `<<` no longer makes a file unreadable** (#85). sops writes
   it as `!!merge <<:`, which was read as a YAML merge and refused as
