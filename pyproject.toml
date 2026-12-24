@@ -190,3 +190,20 @@ warn_unused_ignores = true
 [[tool.mypy.overrides]]
 module = ["requests", "requests.*"]
 ignore_missing_imports = true
+
+# rpds-py (transitive: mcp -> jsonschema -> referencing -> rpds) ships its own
+# stubs, and from 2026.12.2 rpds/__init__.pyi uses PEP 695 type parameter
+# lists. Under python_version = "3.11" mypy rejects that as a [syntax] error,
+# which stops the whole run before it reaches our code (#101).
+#
+# ignore_errors does not help: a syntax error is raised while parsing, not
+# reported as a suppressible error. follow_imports = "skip" stops mypy reading
+# the module, and follow_imports_for_stubs makes that apply to a .pyi as well;
+# without it, stubs are always followed and the error stays. Nothing in src/
+# or lib/ imports rpds, so the only effect is that referencing's rpds-typed
+# internals become Any. Remove once rpds' stubs parse at our floor again, or
+# when the floor reaches 3.12.
+[[tool.mypy.overrides]]
+module = ["rpds", "rpds.*"]
+follow_imports = "skip"
+follow_imports_for_stubs = true
