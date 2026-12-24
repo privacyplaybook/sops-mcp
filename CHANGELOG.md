@@ -54,6 +54,19 @@ itself stores strings.
   Decrypt now takes the type back from each value's `ENC[...,type:float]`
   tag.
 
+### Security
+
+- **glibc 2.44-r39 in the image** (#99). Both Chainguard Python base
+  digests are re-pinned and cosign-verified: glibc, its POSIX locale and
+  `ld-linux` go from 2.44-r32 (v0.12.2) to 2.44-r39, fixing the High
+  CVE-2026-136270, CVE-2026-146838 (fixed in 2.44-r34) and CVE-2026-146837
+  (fixed in 2.44-r38) that the daily scan of `:latest` found. The same
+  bases move OpenSSL from the 4.0.4 release to Wolfi's
+  `4.0.5_git20261222-r0`, a snapshot of the upstream 4.0 branch (commit
+  62c81d6) that is not a tagged OpenSSL release: Wolfi builds `openssl-4.0`
+  from branch snapshots since 22 Dec 2026, so every current base carries
+  one. `lib/check_openssl.py` accepts it as at or above the 4.0.4 floor.
+
 ## [0.12.2]
 
 ### Security
