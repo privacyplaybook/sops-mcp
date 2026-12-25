@@ -454,11 +454,12 @@ python3 lib/pin_base_images.py
 ```
 
 Commit only if the script exited 0 and its summary reads
-`2/2 pinned, 2/2 cosign verified`. If a tag failed to resolve it exits 1
-and writes `"digest": null`; if an image didn't verify against its pinned
-signer (or cosign isn't on PATH) it exits 1 and writes
-`"cosign_signed": false`, which the `verify` job also fails. Either way,
-fix that and re-run. Then:
+`2/2 pinned, 2/2 cosign verified`. If a tag failed to resolve, or an image
+didn't verify against its pinned signer (or cosign isn't on PATH), it exits
+1 and writes nothing: the `Dockerfile` and `base-images.lock.json` are left
+as they were, and it prints, as a diff, what it would have changed (a
+`"digest": null` or `"cosign_signed": false` entry shows which image
+failed). Fix that and re-run. Then:
 
 ```bash
 git add Dockerfile base-images.lock.json
