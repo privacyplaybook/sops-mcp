@@ -33,9 +33,13 @@ MAX_VERIFY_ITERATIONS = 1_000_000
 # The hash and salt sizes verify_authelia_pbkdf2_hash accepts. PBKDF2's cost
 # grows with the derived length as well as the iterations, so the length
 # is fixed at the 64 bytes Authelia and this module write, not taken from
-# the hash being checked.
+# the hash being checked. The salt is different: PBKDF2 reads it once per
+# 64-byte output block, not once per iteration, so its length barely
+# changes the work. Its cap only bounds what is parsed, and sits well above
+# any salt Authelia is configured with (its default is 16 bytes; its
+# `crypto hash generate pbkdf2 --salt-size` writes larger ones on request).
 HASH_BYTES = 64
-MAX_SALT_BYTES = 64
+MAX_SALT_BYTES = 1024
 
 
 def _adapted_b64decode(text: str) -> bytes:
@@ -49,7 +53,7 @@ def verify_authelia_pbkdf2_hash(password: str, encoded: str) -> bool | None:
 
     Returns None when it can't tell: the hash is not in the
     ``$pbkdf2-sha512$<iterations>$<salt>$<hash>`` form this module writes
-    (a 64-byte hash, a salt of at most 64 bytes), or asks for more than
+    (a 64-byte hash, a salt of at most MAX_SALT_BYTES), or asks for more than
     MAX_VERIFY_ITERATIONS. The bounds keep a crafted value from making the
     check arbitrarily expensive.
     """

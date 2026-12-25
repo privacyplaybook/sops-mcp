@@ -37,6 +37,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`sops_add_metadata` checks a `derived` entry against the file**: if the
   key's current value isn't what the transform makes of its source, the
   entry is still recorded, with a warning naming it (never its value).
+- **Authelia hashes with long salts are checked.** The check of a
+  `pbkdf2_sha512_authelia` value accepted salts of at most 64 bytes, so a
+  real Authelia hash made with a larger salt got "could not check" instead
+  of being verified. The cap is now 1024 bytes: PBKDF2 reads the salt once
+  per output block, so its length doesn't multiply the work. The fixed
+  64-byte hash length and the iteration cap are unchanged (#98).
 - **Spec field types.** A derived spec whose `from` or `transform` isn't a
   string, or a generated spec whose `length` isn't an integer, is refused
   with a clear error instead of an internal one (direct handler calls only:
