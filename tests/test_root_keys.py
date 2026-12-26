@@ -13,6 +13,7 @@ import base64
 import hashlib
 import json
 import subprocess
+from pathlib import Path
 
 import pytest
 import yaml
@@ -20,6 +21,8 @@ import yaml
 from sops_mcp import server as server_module
 from sops_mcp import sops as sops_module
 from sops_mcp.authelia_hash import (
+    MAX_SALT_BYTES,
+    _adapted_b64decode,
     generate_authelia_pbkdf2_hash,
     verify_authelia_pbkdf2_hash,
 )
@@ -777,7 +780,8 @@ def test_derivation_holds():
         # hash: a longer one would multiply PBKDF2's work (review #96).
         "$pbkdf2-sha512$1000$c2FsdA$" + "A" * 87_382,
         "$pbkdf2-sha512$1000$c2FsdA$aGFzaA",  # shorter than 64 bytes
-        "$pbkdf2-sha512$1000$" + "A" * 200 + "$" + "A" * 86,  # huge salt
+        # A salt over MAX_SALT_BYTES (1024): 1368 characters is 1026 bytes.
+        "$pbkdf2-sha512$1000$" + "A" * 1368 + "$" + "A" * 86,
     ],
 )
 def test_verify_authelia_hash_cannot_tell(encoded, monkeypatch):
@@ -798,6 +802,39 @@ def test_verify_authelia_hash_reads_another_iteration_count():
     encoded = f"$pbkdf2-sha512$1000${ab64(salt)}${ab64(dk)}"
     assert verify_authelia_pbkdf2_hash("pw", encoded) is True
     assert verify_authelia_pbkdf2_hash("pX", encoded) is False
+
+
+# Hashes written by Authelia v4.39.28 itself, of the password "long-salt-pw":
+#   authelia crypto hash generate pbkdf2 --variant sha512 \
+#     --iterations 100000 --salt-size <1024|1025> --password long-salt-pw
+AUTHELIA_FIXTURES = Path(__file__).parent / "fixtures" / "authelia"
+
+
+def _authelia_hash(salt_bytes: int) -> str:
+    path = AUTHELIA_FIXTURES / f"pbkdf2-sha512-salt{salt_bytes}.txt"
+    encoded = path.read_text().strip()
+    assert len(_adapted_b64decode(encoded.split("$")[3])) == salt_bytes
+    return encoded
+
+
+def test_verify_authelia_hash_with_a_long_salt():
+    # A real Authelia hash with a salt at the cap verifies (#98): the cap
+    # was 64 bytes, which gave such a hash "could not check".
+    encoded = _authelia_hash(MAX_SALT_BYTES)
+    assert verify_authelia_pbkdf2_hash("long-salt-pw", encoded) is True
+    assert verify_authelia_pbkdf2_hash("long-salt-pX", encoded) is False
+    assert derivation_holds(
+        "long-salt-pw", "pbkdf2_sha512_authelia", encoded
+    ) is True
+
+
+def test_verify_authelia_hash_salt_over_the_cap(monkeypatch):
+    def no_pbkdf2(*_args, **_kwargs):
+        raise AssertionError("pbkdf2 ran")
+
+    monkeypatch.setattr("sops_mcp.authelia_hash.hashlib.pbkdf2_hmac", no_pbkdf2)
+    encoded = _authelia_hash(MAX_SALT_BYTES + 1)
+    assert verify_authelia_pbkdf2_hash("long-salt-pw", encoded) is None
 
 
 # --- One parse per mutation (#35 item 4) ------------------------------------
