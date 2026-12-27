@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.3] - 2026-12-27
+
 ### Changed
 
 - **`lib/pin_base_images.py` writes nothing when an image fails.** If a
@@ -14,6 +16,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   signer, it no longer rewrites the `Dockerfile` and
   `base-images.lock.json` before exiting 1: it leaves both as they were,
   prints a diff of what it would have changed, and exits 1 (#82).
+- **CI lints and type-checks `lib/`** (#93). ruff and mypy covered only
+  `src/` and `tests/`; they now also cover the build-time guards and
+  supply-chain scripts in `lib/`, with the findings fixed or exempted with
+  reasons in `pyproject.toml`. Internal only; no behaviour change.
 
 ### Fixed
 
