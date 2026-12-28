@@ -3,7 +3,7 @@
 # ---- build stage ----
 # Wolfi-based image with apk + shell + build toolchain. Used to install
 # Python deps into a venv and to source the sops + age binaries.
-FROM cgr.dev/chainguard/python:latest-dev@sha256:5d13bf641363d42f0427273db2ee330ed8c6a1137bc2b838d8fd487475013e74 AS build
+FROM cgr.dev/chainguard/python:latest-dev@sha256:5e91a3834913ff4e251b9ed79c1a9bb80e8bfb85c1a931a7f6955c49bdbb704b AS build
 
 USER root
 
@@ -64,7 +64,7 @@ RUN python -m pip uninstall --yes pip
 # ---- runtime stage ----
 # Distroless Wolfi Python. No shell, no apk, no package manager. Runs as
 # the built-in `nonroot` user (uid 65532) by default.
-FROM cgr.dev/chainguard/python:latest@sha256:e4f5806c31dcca9ad007ed4a938c2631db164e0e8947a20e086607ca772c668f
+FROM cgr.dev/chainguard/python:latest@sha256:5e04c143c732c2d329d4602ecda2a8939ec5f4928109e55e4f468fb45ec3fa5b
 
 # Anti-squatting annotation required by registry.modelcontextprotocol.io
 # when an OCI image is referenced by a server.json submission. The label
